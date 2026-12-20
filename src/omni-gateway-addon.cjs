@@ -1,9 +1,13 @@
 'use strict';
 
+const { execFile } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { promisify } = require('node:util');
+
+const execFileAsync = promisify(execFile);
 const MAX_COOLDOWN_WAIT_ROUNDS = Math.max(1, Number(process.env.ANTIGRAVITY_OMNI_MAX_WAIT_ROUNDS) || 4);
 const MAX_SINGLE_WAIT_SECONDS = Math.max(10, Number(process.env.ANTIGRAVITY_OMNI_MAX_WAIT_SECONDS) || 180);
 const activeCooldownWaiters = new Map();
@@ -11,6 +15,12 @@ const OMNI_MEDIA_REF_RE = /\[\[OMNI_MEDIA_REF:(omni_[a-f0-9]{16})\]\]/g;
 const OMNI_MEDIA_ID_RE = /^omni_[a-f0-9]{16}$/;
 const MAX_HYDRATED_MEDIA_REFS = 3;
 const MAX_HYDRATED_MEDIA_BYTES = 35 * 1024 * 1024;
+const DEFAULT_MAX_TOOL_IMAGES = 3;
+const DEFAULT_MAX_SINGLE_IMAGE_BYTES = Math.round(3.5 * 1024 * 1024);
+const DEFAULT_MAX_IMAGE_DIM = 2048;
+const PRUNED_SCREENSHOT_MARKER = '[Earlier tool screenshot omitted';
+const MAX_COMPRESSED_IMAGE_CACHE = 32;
+const compressedImageCache = new Map();
 
 function extractOmniMediaRefIds(text) {
   if (typeof text !== 'string' || !text.includes('[[OMNI_MEDIA_REF:')) return [];
@@ -27,6 +37,302 @@ function formatMediaSize(bytes) {
   return bytes >= 1024 * 1024
     ? `${(bytes / (1024 * 1024)).toFixed(2)}MB`
     : `${Math.max(1, Math.round(bytes / 1024))}KB`;
+}
+
+
+function parseNonNegativeInt(raw, fallback) {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(0, Math.floor(n));
+}
+
+function estimateBase64Bytes(b64) {
+  if (typeof b64 !== 'string' || b64.length === 0) return 0;
+  let pad = 0;
+  if (b64.endsWith('==')) pad = 2;
+  else if (b64.endsWith('=')) pad = 1;
+  return Math.max(0, Math.floor((b64.length * 3) / 4) - pad);
+}
+
+function isImageMediaRef(item) {
+  if (!item || typeof item !== 'object') return false;
+  if (typeof item.id === 'string' && OMNI_MEDIA_ID_RE.test(item.id)) return false;
+  return /^image\//i.test(String(item.mediaType || ''));
+}
+
+function isImageMediaItem(item) {
+  return isImageMediaRef(item) && typeof item.data === 'string' && item.data.length > 0;
+}
+
+function findFfmpegBinary() {
+  for (const candidate of ['/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg', '/usr/bin/ffmpeg']) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return 'ffmpeg';
+}
+
+function extForImageMime(mimeType) {
+  const m = String(mimeType || '').toLowerCase();
+  if (m.includes('png')) return 'png';
+  if (m.includes('webp')) return 'webp';
+  if (m.includes('gif')) return 'gif';
+  return 'jpg';
+}
+
+function getCachedCompressedImage(key) {
+  if (!compressedImageCache.has(key)) return null;
+  const entry = compressedImageCache.get(key);
+  // Refresh LRU order
+  compressedImageCache.delete(key);
+  compressedImageCache.set(key, entry);
+  return entry;
+}
+
+function setCachedCompressedImage(key, entry) {
+  if (compressedImageCache.has(key)) compressedImageCache.delete(key);
+  compressedImageCache.set(key, entry);
+  while (compressedImageCache.size > MAX_COMPRESSED_IMAGE_CACHE) {
+    const oldestKey = compressedImageCache.keys().next().value;
+    compressedImageCache.delete(oldestKey);
+  }
+}
+
+async function compressOversizedImage(item, { maxSingleImageBytes, maxDimension }) {
+  if (!maxSingleImageBytes || maxSingleImageBytes <= 0) return null;
+  if (!isImageMediaItem(item)) return null;
+  if (estimateBase64Bytes(item.data) <= maxSingleImageBytes) return null;
+
+  const rawBuf = Buffer.from(item.data, 'base64');
+  if (rawBuf.length <= maxSingleImageBytes) return null;
+
+  const safeDim = Math.min(4096, Math.max(512, Math.floor(maxDimension || DEFAULT_MAX_IMAGE_DIM)));
+  const cacheKey = `${crypto.createHash('sha256').update(rawBuf).digest('hex')}:${safeDim}`;
+  const cached = getCachedCompressedImage(cacheKey);
+  if (cached) {
+    if (!cached.compressed) return null;
+    item.data = cached.data;
+    item.mediaType = 'image/jpeg';
+    if (typeof item.filename === 'string' && item.filename.trim()) {
+      item.filename = item.filename.replace(/\.[a-z0-9]+$/i, '') + '.jpg';
+    }
+    return { beforeBytes: rawBuf.length, afterBytes: cached.afterBytes, fromCache: true };
+  }
+
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'omni-img-opt-'));
+  try {
+    try { await fs.promises.chmod(tmpDir, 0o700); } catch { /* ignore */ }
+    const inPath = path.join(tmpDir, `input.${extForImageMime(item.mediaType)}`);
+    const outPath = path.join(tmpDir, 'output.jpg');
+    await fs.promises.writeFile(inPath, rawBuf, { mode: 0o600 });
+
+    let converted = false;
+    if (process.platform === 'darwin' && fs.existsSync('/usr/bin/sips')) {
+      try {
+        let needsResize = false;
+        try {
+          const { stdout: info } = await execFileAsync('/usr/bin/sips', ['-g', 'pixelWidth', '-g', 'pixelHeight', inPath], {
+            encoding: 'utf8',
+            timeout: 5000
+          });
+          const wMatch = info.match(/pixelWidth:\s*(\d+)/);
+          const hMatch = info.match(/pixelHeight:\s*(\d+)/);
+          const w = wMatch ? Number(wMatch[1]) : 0;
+          const h = hMatch ? Number(hMatch[1]) : 0;
+          needsResize = Math.max(w, h) > safeDim;
+        } catch {
+          needsResize = false;
+        }
+        const sipsArgs = [
+          ...(needsResize ? ['-Z', String(safeDim)] : []),
+          '-s', 'format', 'jpeg',
+          '-s', 'formatOptions', '85',
+          inPath,
+          '--out', outPath
+        ];
+        await execFileAsync('/usr/bin/sips', sipsArgs, { timeout: 10000 });
+        const st = await fs.promises.stat(outPath).catch(() => null);
+        converted = Boolean(st && st.size > 0);
+      } catch {
+        converted = false;
+      }
+    }
+
+    if (!converted) {
+      try {
+        await execFileAsync(findFfmpegBinary(), [
+          '-y', '-i', inPath,
+          '-vf', `scale='min(${safeDim},iw)':'min(${safeDim},ih)':force_original_aspect_ratio=decrease`,
+          '-q:v', '4',
+          '-frames:v', '1',
+          outPath
+        ], { timeout: 10000 });
+        const st = await fs.promises.stat(outPath).catch(() => null);
+        converted = Boolean(st && st.size > 0);
+      } catch {
+        converted = false;
+      }
+    }
+
+    if (!converted) return null;
+    const outBuf = await fs.promises.readFile(outPath);
+    if (outBuf.length === 0 || outBuf.length >= rawBuf.length) {
+      setCachedCompressedImage(cacheKey, { compressed: false });
+      return null;
+    }
+
+    const b64 = outBuf.toString('base64');
+    setCachedCompressedImage(cacheKey, { compressed: true, data: b64, afterBytes: outBuf.length });
+    item.data = b64;
+    item.mediaType = 'image/jpeg';
+    if (typeof item.filename === 'string' && item.filename.trim()) {
+      item.filename = item.filename.replace(/\.[a-z0-9]+$/i, '') + '.jpg';
+    }
+    return { beforeBytes: rawBuf.length, afterBytes: outBuf.length, fromCache: false };
+  } catch {
+    return null;
+  } finally {
+    try { await fs.promises.rm(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+}
+
+function appendPrunedScreenshotNote(part, note) {
+  if (typeof part.content === 'string') {
+    if (part.content.includes(PRUNED_SCREENSHOT_MARKER)) return;
+    part.content = part.content ? `${part.content}\n${note}` : note;
+    if (Array.isArray(part.resultSegments)) {
+      part.resultSegments = [...part.resultSegments, { type: 'text', text: note }];
+    }
+  } else if (part.content == null) {
+    part.content = note;
+    if (Array.isArray(part.resultSegments)) {
+      part.resultSegments = [...part.resultSegments, { type: 'text', text: note }];
+    }
+  }
+}
+
+function pruneToolImages(normalized, {
+  gatewayLog,
+  maxToolImages
+} = {}) {
+  try {
+    const messages = normalized?.messages;
+    if (!Array.isArray(messages) || messages.length === 0) return normalized;
+
+    const keepToolImages = parseNonNegativeInt(
+      maxToolImages !== undefined ? maxToolImages : process.env.ANTIGRAVITY_OMNI_MAX_TOOL_IMAGES,
+      DEFAULT_MAX_TOOL_IMAGES
+    );
+    if (keepToolImages === 0) return normalized;
+
+    let retainedToolImages = 0;
+    let prunedCount = 0;
+    let prunedBytes = 0;
+
+    for (let mi = messages.length - 1; mi >= 0; mi--) {
+      const parts = messages[mi]?.parts;
+      if (!Array.isArray(parts) || parts.length === 0) continue;
+
+      for (let pi = parts.length - 1; pi >= 0; pi--) {
+        const part = parts[pi];
+        if (!part || typeof part !== 'object') continue;
+        if (part.type !== 'tool_result' || !Array.isArray(part.media) || part.media.length === 0) continue;
+
+        const dropIndices = new Set();
+        for (let k = part.media.length - 1; k >= 0; k--) {
+          const item = part.media[k];
+          if (!isImageMediaRef(item)) continue;
+
+          if (retainedToolImages >= keepToolImages) {
+            dropIndices.add(k);
+            prunedCount += 1;
+            prunedBytes += typeof item.data === 'string' ? estimateBase64Bytes(item.data) : Number(item.bytes || 0);
+          } else {
+            retainedToolImages += 1;
+          }
+        }
+
+        if (dropIndices.size > 0) {
+          const remaining = part.media.filter((_, idx) => !dropIndices.has(idx));
+          if (remaining.length > 0) part.media = remaining;
+          else delete part.media;
+
+          const note = `${PRUNED_SCREENSHOT_MARKER} to preserve context budget; latest ${keepToolImages} tool screenshots remain attached.]`;
+          appendPrunedScreenshotNote(part, note);
+        }
+      }
+    }
+
+    if (prunedCount > 0) {
+      const sizeNote = prunedBytes > 0 ? ` (-${formatMediaSize(prunedBytes)})` : '';
+      gatewayLog?.(`[Antigravity Omni CUA] pruned ${prunedCount} older tool screenshot(s)${sizeNote}, kept latest ${keepToolImages}`);
+    }
+  } catch {
+    // Fail safely without disrupting the turn.
+  }
+  return normalized;
+}
+
+async function optimizeToolImages(normalized, {
+  gatewayLog,
+  maxToolImages,
+  maxSingleImageBytes,
+  maxDimension
+} = {}) {
+  try {
+    const messages = normalized?.messages;
+    if (!Array.isArray(messages) || messages.length === 0) return normalized;
+
+    pruneToolImages(normalized, { gatewayLog, maxToolImages });
+
+    const maxBytes = parseNonNegativeInt(
+      maxSingleImageBytes !== undefined ? maxSingleImageBytes : process.env.ANTIGRAVITY_OMNI_MAX_IMAGE_BYTES,
+      DEFAULT_MAX_SINGLE_IMAGE_BYTES
+    );
+    const maxDim = Math.min(4096, Math.max(512, parseNonNegativeInt(
+      maxDimension !== undefined ? maxDimension : process.env.ANTIGRAVITY_OMNI_MAX_IMAGE_DIM,
+      DEFAULT_MAX_IMAGE_DIM
+    )));
+    if (maxBytes === 0) return normalized;
+
+    let compressedCount = 0;
+    let compressedSavedBytes = 0;
+
+    for (let mi = messages.length - 1; mi >= 0; mi--) {
+      const parts = messages[mi]?.parts;
+      if (!Array.isArray(parts) || parts.length === 0) continue;
+
+      for (let pi = parts.length - 1; pi >= 0; pi--) {
+        const part = parts[pi];
+        if (!part || typeof part !== 'object') continue;
+
+        if (part.type === 'tool_result' && Array.isArray(part.media) && part.media.length > 0) {
+          for (let k = part.media.length - 1; k >= 0; k--) {
+            const item = part.media[k];
+            if (!isImageMediaItem(item)) continue;
+            const res = await compressOversizedImage(item, { maxSingleImageBytes: maxBytes, maxDimension: maxDim });
+            if (res) {
+              compressedCount += 1;
+              compressedSavedBytes += Math.max(0, res.beforeBytes - res.afterBytes);
+            }
+          }
+        } else if (part.type === 'media' && isImageMediaItem(part)) {
+          const res = await compressOversizedImage(part, { maxSingleImageBytes: maxBytes, maxDimension: maxDim });
+          if (res) {
+            compressedCount += 1;
+            compressedSavedBytes += Math.max(0, res.beforeBytes - res.afterBytes);
+          }
+        }
+      }
+    }
+
+    if (compressedCount > 0) {
+      gatewayLog?.(`[Antigravity Omni CUA] compressed ${compressedCount} oversized image(s) (-${formatMediaSize(compressedSavedBytes)})`);
+    }
+  } catch {
+    // Fail safely without disrupting the turn.
+  }
+  return normalized;
 }
 
 function hydrateOmniMediaRefs(normalized, { gatewayLog } = {}) {
@@ -390,5 +696,7 @@ function buildCodexUsagePayload({
 module.exports = {
   sendWithCooldownWait,
   buildCodexUsagePayload,
-  hydrateOmniMediaRefs
+  hydrateOmniMediaRefs,
+  pruneToolImages,
+  optimizeToolImages
 };

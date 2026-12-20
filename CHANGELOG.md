@@ -4,6 +4,21 @@ All notable changes to `codex-antigravity-omni` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-20
+
+### Added
+- **Computer Use (`cua_repl`) & Vision Multi-Turn Optimization (`pruneToolImages` + async `optimizeToolImages`)**:
+  - **Pre-resolution rolling-window tool screenshot pruning**: runs before `MEDIA_STORE.resolveNormalized` so dropped screenshots are never decoded or counted against `maxTotalBytes`. Retains the latest **3** `tool_result` screenshots in full fidelity (configurable via `ANTIGRAVITY_OMNI_MAX_TOOL_IMAGES`, set `0` to disable), keeps `resultSegments` in sync, and replaces older historical tool screenshots in transit with a compact context note — keeping Codex rollout history untouched.
+  - **Async cached single-image safety compression**: off-thread transcoding (with a 32-entry SHA-256 LRU cache to avoid re-encoding on repeated turns or blocking concurrent SSE streams) automatically converts any retained image exceeding **3.5 MiB** (configurable via `ANTIGRAVITY_OMNI_MAX_IMAGE_BYTES` / `ANTIGRAVITY_OMNI_MAX_IMAGE_DIM`, default max edge `2048px`) to JPEG via native macOS `sips` or `ffmpeg` fallback inside a private `0o700` temp directory. Normal 1080p/window screenshots pass through untouched with zero overhead.
+  - Preserves non-image tool media (audio/video/PDF) and user-uploaded images untouched during rolling pruning.
+- **Gateway patch `v7` (`/* codex-antigravity-omni-patch-v7 */`)**:
+  - Hooks `OMNI_ADDON.pruneToolImages(normalized, { gatewayLog })` before `MEDIA_STORE.resolveNormalized` and `await OMNI_ADDON.optimizeToolImages(resolved, { gatewayLog })` right before `hydrateOmniMediaRefs`.
+  - Upgrades cleanly from `v1`–`v6` patches.
+
+### Changed
+- **Restored `supports_image_detail_original: true` for image-capable models**:
+  - Because rolling screenshot pruning and 3.5 MiB single-image compression now bound multi-turn payload size safely, both `scripts/patch-gateway.mjs` and `scripts/setup-codex.mjs` re-enable `supports_image_detail_original: true` so Codex Computer Use screenshots remain pixel-sharp for small UI text and coordinate clicking.
+
 ## [1.3.0] - 2026-12-20
 
 ### Added

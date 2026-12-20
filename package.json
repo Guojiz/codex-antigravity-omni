@@ -1,7 +1,7 @@
 {
   "name": "codex-antigravity-omni",
-  "version": "1.3.0",
-  "description": "Full Antigravity-parity omni-modal integration for OpenAI Codex: true main-context video/PDF hydration, native audio input, live Google Search grounding, Nano Banana 3 image gen/edit, cooldown wait queue, and native macOS Menu Bar quota monitor via local Antigravity Gateway.",
+  "version": "1.4.0",
+  "description": "Full Antigravity-parity omni-modal integration for OpenAI Codex: true main-context video/PDF hydration, Computer Use screenshot rolling-window pruning & original-detail clarity, native audio input, live Google Search, 429 cooldown wait queue, and native macOS Menu Bar quota monitor.",
   "type": "module",
   "license": "MIT",
   "author": "Guojiz",

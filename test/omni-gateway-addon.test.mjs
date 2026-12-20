@@ -3,12 +3,15 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const addonPath = require.resolve('../src/omni-gateway-addon.cjs');
 const {
   hydrateOmniMediaRefs,
+  pruneToolImages,
+  optimizeToolImages,
   sendWithCooldownWait,
   buildCodexUsagePayload
 } = require(addonPath);
@@ -393,5 +396,230 @@ describe('omni-gateway-addon: buildCodexUsagePayload', () => {
     assert.equal(payload.rate_limit.allowed, false);
     assert.equal(payload.rate_limit.limit_reached, true);
     assert.equal(payload.rate_limit.primary_window.used_percent, 100);
+  });
+});
+
+function makeSyntheticPng(width, height) {
+  const crcTable = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    crcTable[n] = c >>> 0;
+  }
+  const crc32 = (buf) => {
+    let c = 0xffffffff;
+    for (let i = 0; i < buf.length; i++) c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const chunk = (type, data) => {
+    const t = Buffer.from(type, 'ascii');
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(Buffer.concat([t, data])), 0);
+    return Buffer.concat([len, t, data, crc]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  const stride = width * 3 + 1;
+  const raw = Buffer.alloc(stride * height);
+  let seed = 1337;
+  for (let y = 0; y < height; y++) {
+    raw[y * stride] = 0;
+    for (let x = 0; x < width; x++) {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      const idx = y * stride + 1 + x * 3;
+      raw[idx] = (seed >>> 16) & 0xff;
+      raw[idx + 1] = ((x * 7 + y * 13) ^ (seed >>> 8)) & 0xff;
+      raw[idx + 2] = ((x * 3 - y * 5) ^ seed) & 0xff;
+    }
+  }
+  const idat = zlib.deflateSync(raw, { level: 0 });
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', idat),
+    chunk('IEND', Buffer.alloc(0))
+  ]);
+}
+
+describe('omni-gateway-addon: optimizeToolImages', () => {
+  it('retains only the latest N tool screenshots, preserves non-image tool media and user images, and syncs resultSegments', async () => {
+    const imgB64 = Buffer.from('small-screenshot-bytes').toString('base64');
+    const audioB64 = Buffer.from('audio-bytes').toString('base64');
+    const userImgB64 = Buffer.from('user-uploaded-image').toString('base64');
+
+    const normalized = {
+      messages: [
+        {
+          role: 'user',
+          parts: [
+            { type: 'media', id: 'user_img_1', mediaType: 'image/png', data: userImgB64 }
+          ]
+        },
+        {
+          role: 'user',
+          parts: [
+            {
+              type: 'tool_result',
+              content: 'step 1',
+              resultSegments: [{ type: 'text', text: 'step 1' }],
+              media: [
+                { type: 'media', id: 'shot_1', mediaType: 'image/png', data: imgB64 },
+                { type: 'media', id: 'clip_1', mediaType: 'audio/mpeg', data: audioB64 }
+              ]
+            }
+          ]
+        },
+        {
+          role: 'user',
+          parts: [
+            {
+              type: 'tool_result',
+              content: 'step 2',
+              media: [{ type: 'media', id: 'shot_2', mediaType: 'image/png', data: imgB64 }]
+            },
+            {
+              type: 'tool_result',
+              content: 'step 3',
+              media: [{ type: 'media', id: 'shot_3', mediaType: 'image/png', data: imgB64 }]
+            }
+          ]
+        },
+        {
+          role: 'user',
+          parts: [
+            {
+              type: 'tool_result',
+              content: 'step 4',
+              media: [{ type: 'media', id: 'shot_4', mediaType: 'image/png', data: imgB64 }]
+            },
+            {
+              type: 'tool_result',
+              content: 'step 5',
+              media: [{ type: 'media', id: 'shot_5', mediaType: 'image/png', data: imgB64 }]
+            }
+          ]
+        }
+      ]
+    };
+
+    const logs = [];
+    await optimizeToolImages(normalized, {
+      gatewayLog: (m) => logs.push(m),
+      maxToolImages: 3,
+      maxSingleImageBytes: 1024 * 1024
+    });
+
+    assert.equal(normalized.messages[0].parts[0].data, userImgB64);
+
+    assert.equal(normalized.messages[1].parts[0].media.length, 1);
+    assert.equal(normalized.messages[1].parts[0].media[0].id, 'clip_1');
+    assert.match(normalized.messages[1].parts[0].content, /Earlier tool screenshot omitted/);
+    assert.equal(
+      normalized.messages[1].parts[0].resultSegments.map((s) => s.text).join('\n'),
+      normalized.messages[1].parts[0].content
+    );
+
+    assert.equal(normalized.messages[2].parts[0].media, undefined);
+    assert.match(normalized.messages[2].parts[0].content, /Earlier tool screenshot omitted/);
+
+    assert.equal(normalized.messages[2].parts[1].media[0].id, 'shot_3');
+    assert.equal(normalized.messages[3].parts[0].media[0].id, 'shot_4');
+    assert.equal(normalized.messages[3].parts[1].media[0].id, 'shot_5');
+    assert.equal(logs.length, 1);
+    assert.match(logs[0], /pruned 2 older tool screenshot/);
+  });
+
+  it('prunes pre-resolved fileId/url screenshots before MEDIA_STORE.resolveNormalized', () => {
+    const normalized = {
+      messages: [
+        { parts: [{ type: 'tool_result', content: 'old', media: [{ type: 'media', id: 'f1', mediaType: 'image/png', fileId: 'file_1' }] }] },
+        { parts: [{ type: 'tool_result', content: 'new1', media: [{ type: 'media', id: 'f2', mediaType: 'image/png', url: 'https://example.com/2.png' }] }] },
+        { parts: [{ type: 'tool_result', content: 'new2', media: [{ type: 'media', id: 'f3', mediaType: 'image/png', fileId: 'file_3' }] }] }
+      ]
+    };
+    pruneToolImages(normalized, { maxToolImages: 2 });
+    assert.equal(normalized.messages[0].parts[0].media, undefined);
+    assert.match(normalized.messages[0].parts[0].content, /Earlier tool screenshot omitted/);
+    assert.equal(normalized.messages[1].parts[0].media[0].id, 'f2');
+    assert.equal(normalized.messages[2].parts[0].media[0].id, 'f3');
+  });
+
+  it('disables pruning when maxToolImages is 0', async () => {
+    const imgB64 = Buffer.from('tiny').toString('base64');
+    const normalized = {
+      messages: [
+        { parts: [{ type: 'tool_result', content: 'a', media: [{ type: 'media', id: 's1', mediaType: 'image/png', data: imgB64 }] }] },
+        { parts: [{ type: 'tool_result', content: 'b', media: [{ type: 'media', id: 's2', mediaType: 'image/png', data: imgB64 }] }] },
+        { parts: [{ type: 'tool_result', content: 'c', media: [{ type: 'media', id: 's3', mediaType: 'image/png', data: imgB64 }] }] },
+        { parts: [{ type: 'tool_result', content: 'd', media: [{ type: 'media', id: 's4', mediaType: 'image/png', data: imgB64 }] }] }
+      ]
+    };
+
+    await optimizeToolImages(normalized, { maxToolImages: 0, maxSingleImageBytes: 0 });
+    for (const msg of normalized.messages) {
+      assert.equal(msg.parts[0].media.length, 1);
+    }
+  });
+
+  it('compresses oversized single PNG images into smaller JPEGs and caches repeated turns', async () => {
+    const bigPng = makeSyntheticPng(256, 256);
+    assert.ok(bigPng.length > 50 * 1024);
+
+    const normalized = {
+      messages: [
+        {
+          parts: [
+            {
+              type: 'tool_result',
+              content: '4k screenshot',
+              media: [{
+                type: 'media',
+                id: 'big_shot',
+                mediaType: 'image/png',
+                filename: 'screen.png',
+                data: bigPng.toString('base64')
+              }]
+            }
+          ]
+        }
+      ]
+    };
+
+    const logs = [];
+    await optimizeToolImages(normalized, {
+      gatewayLog: (m) => logs.push(m),
+      maxToolImages: 3,
+      maxSingleImageBytes: 20 * 1024,
+      maxDimension: 1024
+    });
+
+    const item = normalized.messages[0].parts[0].media[0];
+    const outBuf = Buffer.from(item.data, 'base64');
+    assert.equal(item.mediaType, 'image/jpeg');
+    assert.equal(item.filename, 'screen.jpg');
+    assert.ok(outBuf.length < bigPng.length);
+    assert.equal(outBuf[0], 0xff);
+    assert.equal(outBuf[1], 0xd8);
+    assert.equal(logs.length, 1);
+    assert.match(logs[0], /compressed 1 oversized image/);
+
+    // Second turn with identical PNG hits LRU cache without re-running sips/ffmpeg
+    const repeat = {
+      messages: [{
+        parts: [{
+          type: 'tool_result',
+          content: 'repeat',
+          media: [{ type: 'media', id: 'big_shot_2', mediaType: 'image/png', filename: 'screen2.png', data: bigPng.toString('base64') }]
+        }]
+      }]
+    };
+    await optimizeToolImages(repeat, { maxToolImages: 3, maxSingleImageBytes: 20 * 1024, maxDimension: 1024 });
+    assert.equal(repeat.messages[0].parts[0].media[0].mediaType, 'image/jpeg');
+    assert.equal(repeat.messages[0].parts[0].media[0].data, item.data);
   });
 });

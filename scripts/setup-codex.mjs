@@ -39,7 +39,7 @@ function chooseNodeBinary() {
 
 function normalizeModelCapabilities(m) {
   let audioAdded = false;
-  let safeImageDetailSet = false;
+  let originalImageDetailSet = false;
   if (m.supports_audio === true) {
     const mods = Array.isArray(m.input_modalities) ? [...m.input_modalities] : ['text'];
     if (!mods.includes('audio')) {
@@ -48,11 +48,11 @@ function normalizeModelCapabilities(m) {
       audioAdded = true;
     }
   }
-  if (m.supports_images === true && m.supports_image_detail_original !== false) {
-    m.supports_image_detail_original = false;
-    safeImageDetailSet = true;
+  if (m.supports_images === true && m.supports_image_detail_original !== true) {
+    m.supports_image_detail_original = true;
+    originalImageDetailSet = true;
   }
-  return { audioAdded, safeImageDetailSet };
+  return { audioAdded, originalImageDetailSet };
 }
 
 async function buildFreshCatalogFromGateway() {
@@ -137,17 +137,17 @@ async function updateModelCatalog(codexHome, { dryRun, rebuildCatalog }) {
   const data = JSON.parse(raw);
   const models = Array.isArray(data.models) ? data.models : [];
   let audioAdded = 0;
-  let safeImageDetailCount = 0;
+  let originalImageDetailCount = 0;
 
   for (const m of models) {
     if (!m || typeof m !== 'object') continue;
     const res = normalizeModelCapabilities(m);
     if (res.audioAdded) audioAdded++;
-    if (res.safeImageDetailSet) safeImageDetailCount++;
+    if (res.originalImageDetailSet) originalImageDetailCount++;
   }
 
-  console.log(`[MODEL CATALOG] ${catalogPath}: audio modality added=${audioAdded}, safe compressed image detail set=${safeImageDetailCount}.`);
-  if (!dryRun && (audioAdded > 0 || safeImageDetailCount > 0)) {
+  console.log(`[MODEL CATALOG] ${catalogPath}: audio modality added=${audioAdded}, original image detail enabled=${originalImageDetailCount}.`);
+  if (!dryRun && (audioAdded > 0 || originalImageDetailCount > 0)) {
     const backup = `${catalogPath}.omni-orig`;
     if (!fs.existsSync(backup)) fs.writeFileSync(backup, raw, 'utf8');
     fs.writeFileSync(catalogPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');

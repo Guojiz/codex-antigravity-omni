@@ -2,7 +2,7 @@
 
 # Codex Antigravity Omni
 
-[![Version](https://img.shields.io/badge/version-1.3.0-2563eb)](https://github.com/Guojiz/codex-antigravity-omni)
+[![Version](https://img.shields.io/badge/version-1.4.0-2563eb)](https://github.com/Guojiz/codex-antigravity-omni)
 [![License: MIT](https://img.shields.io/badge/license-MIT-16a34a)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D20.0.0-059669)](https://nodejs.org/)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-f59e0b)](./package.json)
@@ -19,11 +19,11 @@
 
 1. **音频被两处截断**：网关模型目录未把 `audio` 写入 `input_modalities`；同时媒体解析层只识别嵌套 `input_audio` 对象，不识别 Codex Responses API 发出的 `audio_url`。
 2. **视频与 PDF 无法直接进主会话**：Codex 客户端（Rust 二进制 `0.179.0`）原生输入仅支持 `text`、`image`、`audio`，缺少 `input_video`、`input_file` 与 `video_read` 工具（尽管 OpenAI 服务端 Responses API 已为 `gpt-6.3-astra` 定义了 `input_video_reference` + `video_read`）。
-3. **高分辨率视觉线程容易触发体积膨胀与 TCP 408**：默认 64 MB 请求体/提示词上限与 30s `headersTimeout` 在多轮图片或大载荷场景下容易超时；而盲目开启 `supports_image_detail_original: true` 又会导致多轮 4K PNG 急剧膨胀。
+3. **Computer Use 与多轮视觉线程容易体积膨胀或变糊**：默认 64 MB 请求体上限与 30s `headersTimeout` 在连续桌面截图下容易触发 408；而简单一刀切关闭 `supports_image_detail_original` 又会让 Computer Use 窗口截图被降采样，导致小字按钮和坐标点击精度下降。
 4. **临时 429 冷却会直接打断长会话**：账号池短时冷却时缺少静默 SSE 保活排队机制，多会话并发时容易反复失败。
 5. **缺少实时额度可见性**：Codex 侧默认看不到本机网关的 5 小时/周周期剩余额度、并发槽位与冷却排队状态。
 
-**Codex Antigravity Omni (v1.3.0)** 通过「可移植网关 `v6` 补丁 + 12 工具 `gemini-omnimodal` MCP Server + 原生 macOS 菜单栏应用」补齐上述链路。深入协议剖析见 [docs/architecture.md](./docs/architecture.md)。
+**Codex Antigravity Omni (v1.4.0)** 通过「可移植网关 `v7` 补丁 + 12 工具 `gemini-omnimodal` MCP Server + 原生 macOS 菜单栏应用」补齐上述链路。深入协议剖析见 [docs/architecture.md](./docs/architecture.md)。
 
 ---
 
@@ -31,10 +31,10 @@
 
 ```text
 Codex Desktop / CLI (0.179+)
- ├── 原生主会话链路（v6 补丁 + 配置升级，支持 --revert 完整回滚）
+ ├── 原生主会话链路（v7 补丁 + 配置升级，支持 --revert 完整回滚）
  │    ├── 统一模型目录 + Effort 档位（自动合并 *-low/medium/high/xhigh）
  │    ├── 原生主会话听音频（input_modalities 开放 audio + 兼容 audio_url）
- │    ├── 安全默认图片细节（supports_image_detail_original: false，防多轮 4K PNG 膨胀）
+ │    ├── Computer Use 高清截图 + 滚动瘦身（原图细节开启 + 只保留最近 3 张工具截图 + >3.5 MB 自动 JPEG 限边）
  │    ├── 主会话媒体回填（[[OMNI_MEDIA_REF:...]] -> tool_result.media，模拟 Antigravity）
  │    ├── 抗 408 与静默排队（256MB 上限 / 900s 超时 / 120s keepAlive / 429 最多 4 轮保活等待）
  │    ├── 原生实时联网搜索（web_search = "live"）
@@ -52,12 +52,12 @@ Codex Desktop / CLI (0.179+)
 
 ## 能力矩阵
 
-| 能力 | 原生 Antigravity | 默认接入 Codex | Codex Antigravity Omni v1.3.0 |
+| 能力 | 原生 Antigravity | 默认接入 Codex | Codex Antigravity Omni v1.4.0 |
 | :--- | :---: | :---: | :---: |
 | 统一模型目录与 Effort 档位 | ✅ | 需手动维护 | ✅ 自动合并生成/同步 |
-| 图片输入（防多轮 4K PNG 膨胀） | ✅ | 易膨胀/易超时 | ✅ `supports_image_detail_original: false` + 256 MB 网关上限 |
+| Computer Use 与高清视觉（防滚雪球） | ✅ | 易膨胀或被降采样变糊 | ✅ 原图细节 + 最近 3 张工具截图滚动瘦身 + >3.5 MB 自动压 JPEG + 256 MB 上限 |
 | 主会话原生听音频 | ✅ | ❌ 两处截断 | ✅ `audio` 模态 + `audio_url` 兼容 + `load_audio` |
-| 主会话跨轮看视频 / 读 PDF | ✅ (`FunctionResponsePart`) | ❌ 客户端协议无入口 | ✅ `load_video` / `load_document` + `v6` 网关回填 |
+| 主会话跨轮看视频 / 读 PDF | ✅ (`FunctionResponsePart`) | ❌ 客户端协议无入口 | ✅ `load_video` / `load_document` + `v7` 网关回填 |
 | 独立视频 / 文档 / 音频 / 批处理分析 | ✅ | ❌ | ✅ 60 扩展名 / 52 唯一 MIME（含 4K ffmpeg 自动代理、PDF 切片） |
 | 实时 Google Search Grounding | ✅ | ⚠️ 常被设为 `disabled` | ✅ `web_search = "live"` + `gemini_search`（支持域名优先） |
 | Nano Banana 3 / Flash Image 生图改图 | ✅ | 会话内 | ✅ `generate_image_file` / `edit_image_file` 落盘 + 内联回显 |
@@ -75,7 +75,7 @@ Codex Desktop / CLI (0.179+)
 
 | 工具 | 作用与限制 |
 | :--- | :--- |
-| `load_video` | 将本地视频（自动代理/原文件 **≤ 12 MB**，默认上限 720p，支持 `start_sec`/`end_sec`/`fps`/`max_height`）缓存并写入 `[[OMNI_MEDIA_REF:...]]`，由网关 `v6` 补丁在请求时直接回填至模型上下文（画+音）。 |
+| `load_video` | 将本地视频（自动代理/原文件 **≤ 12 MB**，默认上限 720p，支持 `start_sec`/`end_sec`/`fps`/`max_height`）缓存并写入 `[[OMNI_MEDIA_REF:...]]`，由网关 `v7` 补丁在请求时直接回填至模型上下文（画+音）。 |
 | `load_document` | 将本地 PDF / Office / Notebook 文档（**≤ 15 MB**，PDF 支持 `page_start`/`page_end` 分页切片）缓存并回填至主会话上下文。 |
 | `load_audio` | 将本地音频以原生 MCP `AudioContent` 直接附着到当前主会话（超过 **8 MB** 或非直连格式自动压为单声道 24 kHz MP3，支持 `start_sec`/`end_sec`）。 |
 | `unload_media` | 按 `media_id`（格式 `omni_<16 位十六进制>`）或 `all: true` 卸载主会话媒体缓存（删除 `.bin` 并标记 `unloaded: true`）。 |
@@ -108,16 +108,16 @@ Codex Desktop / CLI (0.179+)
 
 ## 抗 408 与冷却排队保护
 
-网关 `v6` 补丁（标记 `/* codex-antigravity-omni-patch-v6 */`）会将 `src/omni-gateway-addon.cjs` 复制进目标 `antigravity-gateway/src/` 目录，做到完全可移植且支持 `--revert` 干净卸载：
+网关 `v7` 补丁（标记 `/* codex-antigravity-omni-patch-v7 */`）会将 `src/omni-gateway-addon.cjs` 复制进目标 `antigravity-gateway/src/` 目录，做到完全可移植且支持 `--revert` 干净卸载：
 
-| 层级 | 参数 / 机制 | 原默认值 | Omni v6 默认值 |
+| 层级 | 参数 / 机制 | 原默认值 | Omni v7 默认值 |
 | :--- | :--- | :--- | :--- |
 | 网关体积上限 | `REQUEST_LIMIT` / `PROMPT_BYTE_LIMIT` | 64 MB | **256 MB** |
 | 网关请求超时 | `REQUEST_TIMEOUT` | 300s | **900s** |
 | Node HTTP 超时 | `server.requestTimeout` | `REQUEST_TIMEOUT + 10s` | `REQUEST_TIMEOUT + 30s`（**930s**） |
 | Node HTTP 连接 | `headersTimeout` / `keepAliveTimeout` | 30s / 默认 | **120s** / **120s** |
 | 429 冷却排队 | `sendWithCooldownWait` | 直接返回 429 | 静默保活等待，最多 **4 轮**、单轮上限 **180s**，响应 `AbortSignal` 秒退 |
-| 图片细节安全默认 | `supports_image_detail_original` | 依上游配置 | 固定 **`false`**（防止多轮 4K PNG 膨胀） |
+| Computer Use 截图保清与瘦身 | `supports_image_detail_original` + `optimizeToolImages` | 依上游配置 / 无历史裁剪 | 开启 **`true`** 保清 + 仅留最新 **3 张**工具截图 + 单图 **> 3.5 MB** 自动压 JPEG (`2048px`) |
 | Codex 重试与空闲 | `request_max_retries` / `stream_max_retries` / `stream_idle_timeout_ms` | 默认 | **8** / **8** / **600000**（600s） |
 
 ---
@@ -157,7 +157,7 @@ npm run install:omni
 
 `install:omni` 自动执行 4 步（修改前均保留 `.omni-orig` 备份）：
 
-1. 对本机 `antigravity-gateway` 应用 `v6` 补丁并复制 `src/omni-gateway-addon.cjs`，通过 `node --check` 校验语法。
+1. 对本机 `antigravity-gateway` 应用 `v7` 补丁并复制 `src/omni-gateway-addon.cjs`，通过 `node --check` 校验语法。
 2. 升级或重建 `$CODEX_HOME/antigravity-models.json`（默认 `~/.codex`），更新 `$CODEX_HOME/config.toml`（写入 `usage_url`、重试/空闲超时、`web_search = "live"` 与 `[mcp_servers.gemini-omnimodal]`）。
 3. 尝试通过 macOS LaunchAgent（`io.github.leefeee.antigravity-gateway`）重启网关；若健康检查失败会自动回滚补丁（非 LaunchAgent 环境请手动重启网关）。
 4. 运行 `npm run doctor`（共 15 项端到端检查，涵盖补丁、模型列表、额度接口、配置、原生 `audio_url`、MCP 握手与工具链实测）。
@@ -169,8 +169,8 @@ npm run install:omni
 | 命令 | 说明 |
 | :--- | :--- |
 | `npm run install:omni` | 一键打补丁、配 Codex、重启网关并跑 `doctor`（支持 `--skip-doctor`、`--no-patch`） |
-| `npm run patch` | 应用网关 `v6` 补丁（可传 `--gateway-dir <path>`） |
-| `npm run patch:check` | 检查网关 `v6` 补丁与 `omni-gateway-addon.cjs` 安装状态 |
+| `npm run patch` | 应用网关 `v7` 补丁（可传 `--gateway-dir <path>`） |
+| `npm run patch:check` | 检查网关 `v7` 补丁与 `omni-gateway-addon.cjs` 安装状态 |
 | `npm run patch:revert` | 从 `.omni-orig` 备份回滚补丁并移除 `src/omni-gateway-addon.cjs` |
 | `npm run setup` | 更新 Codex 配置与模型目录（支持 `--dry-run`、`--uninstall`、`--rebuild-catalog`） |
 | `npm run setup:rebuild` | 从本机网关重新生成合并版 `antigravity-models.json` |
@@ -196,6 +196,9 @@ CLI bin 别名：`codex-antigravity-omni-mcp`、`codex-antigravity-omni-install`
 | `ANTIGRAVITY_OMNI_FAST_MODEL` | `gemini-helium` | 快速分诊模型 |
 | `ANTIGRAVITY_OMNI_IMAGE_MODEL` | `gemini-nano-banana-3` | 默认生图/改图模型 |
 | `ANTIGRAVITY_OMNI_CACHE_DIR` | `~/.antigravity-gateway/omni-media` | 主会话媒体回填缓存目录 |
+| `ANTIGRAVITY_OMNI_MAX_TOOL_IMAGES` | `3`（`0` 表示关闭裁剪） | 转发上游时保留的最新工具截图数量（防 Computer Use 滚雪球） |
+| `ANTIGRAVITY_OMNI_MAX_IMAGE_BYTES` | `3670016`（3.5 MiB，`0` 关闭） | 超过该字节的单张图片自动压为高质量 JPEG |
+| `ANTIGRAVITY_OMNI_MAX_IMAGE_DIM` | `2048`（范围 `512`–`4096`） | 超大单图自动压缩时的最大边长像素 |
 | `ANTIGRAVITY_OMNI_MAX_WAIT_ROUNDS` | `4`（最小 `1`） | 临时 429 最大静默等待轮数 |
 | `ANTIGRAVITY_OMNI_MAX_WAIT_SECONDS` | `180`（最小 `10`） | 单轮冷却等待上限（秒） |
 | `ANTIGRAVITY_DOCTOR_MODEL` | `gemini-helium` | `doctor` 自检使用的模型 |

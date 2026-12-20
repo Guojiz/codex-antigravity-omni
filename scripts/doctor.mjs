@@ -262,7 +262,7 @@ async function main() {
   // 1. Gateway patch check
   try {
     execFileSync(process.execPath, [PATCH_SCRIPT, '--check'], { stdio: 'pipe' });
-    record('Gateway patch', true, 'v6 patch verified (audio_url + 256MB cap + cooldown queue + hydration + /v1/codex-usage)');
+    record('Gateway patch', true, 'v7 patch verified (audio_url + CUA original-detail & rolling screenshot pruning + 256MB cap + cooldown queue + hydration + /v1/codex-usage)');
   } catch {
     record('Gateway patch', false, 'Gateway is not patched yet');
   }
@@ -337,7 +337,7 @@ async function main() {
     const init = await mcp.request('initialize', {
       protocolVersion: '2025-03-26',
       capabilities: {},
-      clientInfo: { name: 'doctor', version: '1.3.0' }
+      clientInfo: { name: 'doctor', version: '1.4.0' }
     });
     const toolsList = await mcp.request('tools/list', {});
     const toolNames = (toolsList.tools || []).map((t) => t.name);

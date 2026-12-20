@@ -80,7 +80,7 @@ function checkJsSyntax(code, ext = '.cjs') {
 }
 
 describe('patch-gateway', () => {
-  it('patchMultimedia applies v6 audio_url patch, stays valid JS, and is idempotent', () => {
+  it('patchMultimedia applies v7 audio_url patch, stays valid JS, and is idempotent', () => {
     const first = patchMultimedia(MULTIMEDIA_FIXTURE);
     assert.equal(first.changed, true);
     assert.equal(first.alreadyPatched, false);
@@ -102,7 +102,7 @@ describe('patch-gateway', () => {
     );
   });
 
-  it('patchGatewayEntry applies all v6 anchors, passes syntax check, and is idempotent', () => {
+  it('patchGatewayEntry applies all v7 anchors, passes syntax check, and is idempotent', () => {
     const first = patchGatewayEntry(GATEWAY_ENTRY_FIXTURE);
     assert.equal(first.changed, true);
     assert.equal(first.alreadyPatched, false);
@@ -112,11 +112,13 @@ describe('patch-gateway', () => {
     assert.ok(out.includes('require("./src/omni-gateway-addon.cjs")'));
     assert.equal((out.match(/256 \* 1024 \* 1024/g) || []).length, 2);
     assert.ok(out.includes('900000'));
-    assert.ok(out.includes('supports_image_detail_original: false,'));
+    assert.ok(out.includes('supports_image_detail_original: supportsImages,'));
     assert.ok(out.includes("...(supportsAudio ? ['audio'] : [])"));
+    assert.ok(out.includes('OMNI_ADDON.pruneToolImages(normalized, { gatewayLog });'));
+    assert.ok(out.includes('await OMNI_ADDON.optimizeToolImages(resolved, { gatewayLog });'));
     assert.ok(out.includes('OMNI_ADDON.hydrateOmniMediaRefs(resolved, { gatewayLog });'));
     assert.equal((out.match(/OMNI_ADDON\.sendWithCooldownWait\(/g) || []).length, 2);
-    assert.equal((out.match(/, \{ gatewayLog \}\);/g) || []).length, 3);
+    assert.equal((out.match(/, \{ gatewayLog \}\);/g) || []).length, 5);
     assert.ok(out.includes("route === '/v1/codex-usage'"));
     assert.ok(out.includes('server.requestTimeout = REQUEST_TIMEOUT + 30000;'));
     assert.ok(out.includes('server.headersTimeout = 120000;'));

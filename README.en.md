@@ -2,7 +2,7 @@
 
 # Codex Antigravity Omni
 
-[![Version](https://img.shields.io/badge/version-1.3.0-2563eb)](https://github.com/Guojiz/codex-antigravity-omni)
+[![Version](https://img.shields.io/badge/version-1.4.0-2563eb)](https://github.com/Guojiz/codex-antigravity-omni)
 [![License: MIT](https://img.shields.io/badge/license-MIT-16a34a)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D20.0.0-059669)](https://nodejs.org/)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-f59e0b)](./package.json)
@@ -19,11 +19,11 @@ Connecting `antigravity-gateway` to Codex `0.179.0` out of the box hits several 
 
 1. **Audio is truncated in two places**: the gateway catalog does not expose `audio` in `input_modalities`, and the multimedia parser expects nested `input_audio` objects instead of Codex Responses API `audio_url` fields.
 2. **Video and PDF cannot enter the main conversation natively**: the Codex `0.179.0` Rust binary supports only `text`, `image`, and `audio` inputs, lacking `input_video`, `input_file`, and `video_read` (even though OpenAI's server-side Responses API documents `input_video_reference` + `video_read` for `gpt-6.3-astra`).
-3. **High-resolution vision threads risk bloat and TCP 408 errors**: the default 64 MB body/prompt caps and 30s `headersTimeout` can time out on heavy threads, while enabling `supports_image_detail_original: true` causes multi-turn 4K PNG payload bloat.
+3. **Computer Use & multi-turn vision threads risk either bloat or blurry clicks**: default 64 MB caps and 30s `headersTimeout` time out on screenshot-heavy runs, while globally forcing `supports_image_detail_original: false` downscales Computer Use screenshots and hurts small-label / coordinate click accuracy.
 4. **Temporary 429 cooldowns abort active turns**: without silent SSE keep-alive waiting during short account-pool cooldowns, concurrent sessions fail prematurely.
 5. **No live quota visibility**: Codex does not show local 5-hour/weekly quota windows, concurrency slots, or cooldown wait queues by default.
 
-**Codex Antigravity Omni (v1.3.0)** closes these gaps with a portable gateway `v6` patch, a 12-tool `gemini-omnimodal` MCP server, and a native SwiftUI macOS Menu Bar app. See [docs/architecture.md](./docs/architecture.md) for the full technical breakdown.
+**Codex Antigravity Omni (v1.4.0)** closes these gaps with a portable gateway `v7` patch, a 12-tool `gemini-omnimodal` MCP server, and a native SwiftUI macOS Menu Bar app. See [docs/architecture.md](./docs/architecture.md) for the full technical breakdown.
 
 ---
 
@@ -31,10 +31,10 @@ Connecting `antigravity-gateway` to Codex `0.179.0` out of the box hits several 
 
 ```text
 Codex Desktop / CLI (0.179+)
- ├── Native main-context path (portable v6 gateway patch + Codex config, clean --revert)
+ ├── Native main-context path (portable v7 gateway patch + Codex config, clean --revert)
  │    ├── Consolidated model catalog + effort sliders (*-low/medium/high/xhigh)
  │    ├── Native audio input (audio modality exposed + audio_url compatibility)
- │    ├── Safe image detail default (supports_image_detail_original: false, prevents 4K PNG bloat)
+ │    ├── Crisp Computer Use vision (supports_image_detail_original: true + rolling 3-screenshot pruning + >3.5 MB auto-JPEG)
  │    ├── Main-context media hydration ([[OMNI_MEDIA_REF:...]] -> tool_result.media)
  │    ├── Anti-408 & cooldown wait queue (256MB cap / 900s timeout / 120s keepAlive / up to 4 silent 429 waits)
  │    ├── Native live web search (web_search = "live")
@@ -52,12 +52,12 @@ Codex Desktop / CLI (0.179+)
 
 ## Capability Matrix
 
-| Capability | Native Antigravity | Default Codex + Gateway | Codex Antigravity Omni v1.3.0 |
+| Capability | Native Antigravity | Default Codex + Gateway | Codex Antigravity Omni v1.4.0 |
 | :--- | :---: | :---: | :---: |
 | Consolidated models & effort levels | ✅ | Manual setup | ✅ Auto-built / synced |
-| Image input (without multi-turn 4K PNG bloat) | ✅ | Prone to bloat / timeouts | ✅ `supports_image_detail_original: false` + 256 MB cap |
+| Computer Use & crisp vision (no payload snowball) | ✅ | Bloats or gets downscaled | ✅ Original detail + latest 3 tool screenshots rolling prune + >3.5 MB auto-JPEG + 256 MB cap |
 | Native main-context audio | ✅ | ❌ Truncated in 2 places | ✅ `audio` modality + `audio_url` + `load_audio` |
-| Main-context video / PDF across follow-ups | ✅ (`FunctionResponsePart`) | ❌ Missing in client protocol | ✅ `load_video` / `load_document` + `v6` hydration |
+| Main-context video / PDF across follow-ups | ✅ (`FunctionResponsePart`) | ❌ Missing in client protocol | ✅ `load_video` / `load_document` + `v7` hydration |
 | One-shot video / doc / audio / batch analysis | ✅ | ❌ | ✅ 60 extensions / 52 unique MIME types (4K ffmpeg proxy, PDF slicing) |
 | Live Google Search grounding | ✅ | ⚠️ Often `disabled` | ✅ `web_search = "live"` + `gemini_search` (domain priority) |
 | Nano Banana 3 / Flash Image gen & edit | ✅ | In-thread only | ✅ `generate_image_file` / `edit_image_file` (save + inline preview) |
@@ -75,7 +75,7 @@ Codex Desktop / CLI (0.179+)
 
 | Tool | Behavior & Limits |
 | :--- | :--- |
-| `load_video` | Caches a local video (auto-proxy or raw **≤ 12 MB**, default 720p max height, optional `start_sec`/`end_sec`/`fps`/`max_height`) and emits `[[OMNI_MEDIA_REF:...]]`, which the `v6` gateway addon hydrates into `tool_result.media` (visual + audio) across turns. |
+| `load_video` | Caches a local video (auto-proxy or raw **≤ 12 MB**, default 720p max height, optional `start_sec`/`end_sec`/`fps`/`max_height`) and emits `[[OMNI_MEDIA_REF:...]]`, which the `v7` gateway addon hydrates into `tool_result.media` (visual + audio) across turns. |
 | `load_document` | Caches a local PDF / Office / Notebook document (**≤ 15 MB**, optional PDF `page_start`/`page_end` slicing) and hydrates it into the main conversation context across turns. |
 | `load_audio` | Returns a local audio clip directly as native MCP `AudioContent` (auto-compressed to mono 24 kHz MP3 under **8 MB** when needed; optional `start_sec`/`end_sec`). |
 | `unload_media` | Unloads cached main-context media by `media_id` (`omni_<16 hex chars>`) or `all: true` (deletes `.bin` and marks `unloaded: true`). |
@@ -108,23 +108,23 @@ Exact local media-prep coverage: **60 file extensions / 52 unique MIME types** (
 
 ## Anti-408 Timeouts & Cooldown Wait Queue
 
-The gateway `v6` patch (`/* codex-antigravity-omni-patch-v6 */`) copies `src/omni-gateway-addon.cjs` directly into `antigravity-gateway/src/` for full portability and clean `--revert` removal:
+The gateway `v7` patch (`/* codex-antigravity-omni-patch-v7 */`) copies `src/omni-gateway-addon.cjs` directly into `antigravity-gateway/src/` for full portability and clean `--revert` removal:
 
-| Layer | Setting / Mechanism | Original Default | Omni v6 Default |
+| Layer | Setting / Mechanism | Original Default | Omni v7 Default |
 | :--- | :--- | :--- | :--- |
 | Gateway body/prompt caps | `REQUEST_LIMIT` / `PROMPT_BYTE_LIMIT` | 64 MB | **256 MB** |
 | Gateway request timeout | `REQUEST_TIMEOUT` | 300s | **900s** |
 | Node HTTP request timeout | `server.requestTimeout` | `REQUEST_TIMEOUT + 10s` | `REQUEST_TIMEOUT + 30s` (**930s**) |
 | Node HTTP headers / keepAlive | `headersTimeout` / `keepAliveTimeout` | 30s / Node default | **120s** / **120s** |
 | 429 cooldown wait queue | `sendWithCooldownWait` | Fails immediately | Silent wait, up to **4 rounds**, **180s** max single wait, instant exit on `AbortSignal` |
-| Image detail safe default | `supports_image_detail_original` | Upstream-driven | Forced **`false`** (prevents multi-turn 4K PNG bloat) |
+| Computer Use image clarity & pruning | `supports_image_detail_original` + `optimizeToolImages` | Upstream / unpruned | **`true`** for sharp UI + keep latest **3** tool screenshots + **> 3.5 MiB** auto-JPEG (`2048px`) |
 | Codex retries & idle timeout | `request_max_retries` / `stream_max_retries` / `stream_idle_timeout_ms` | Codex default | **8** / **8** / **600000** (600s) |
 
 ---
 
 ## Live Quota Monitoring
 
-The `v6` patch adds a **loopback-only** `GET /v1/codex-usage` endpoint (non-loopback returns `403`, `Cache-Control: no-store`, account emails masked to `ab***@domain`):
+The `v7` patch adds a **loopback-only** `GET /v1/codex-usage` endpoint (non-loopback returns `403`, `Cache-Control: no-store`, account emails masked to `ab***@domain`):
 
 1. **Codex native integration**: `setup-codex.mjs` sets `usage_url = "http://127.0.0.1:9897/v1/codex-usage"` under `[model_providers.antigravity]`.
 2. **MCP tool**: call `antigravity_quota` directly inside any Codex session.
@@ -157,7 +157,7 @@ npm run install:omni
 
 `install:omni` performs 4 steps (saving `.omni-orig` backups before modifying any file):
 
-1. Copies `src/omni-gateway-addon.cjs` into `antigravity-gateway/src/`, applies the `v6` patch, and verifies syntax via `node --check`.
+1. Copies `src/omni-gateway-addon.cjs` into `antigravity-gateway/src/`, applies the `v7` patch, and verifies syntax via `node --check`.
 2. Updates or rebuilds `$CODEX_HOME/antigravity-models.json` (defaults to `~/.codex`) and configures `$CODEX_HOME/config.toml` (`usage_url`, retries/idle timeout, `web_search = "live"`, and `[mcp_servers.gemini-omnimodal]`).
 3. Restarts `antigravity-gateway` via its macOS LaunchAgent (`io.github.leefeee.antigravity-gateway`) when present, automatically reverting if the health check fails (restart manually on non-LaunchAgent setups).
 4. Runs `npm run doctor` (15 end-to-end checks covering patch verification, `/v1/models`, `/v1/codex-usage`, Codex config, native `audio_url`, MCP handshake, and live tool checks).
@@ -169,8 +169,8 @@ Restart Codex Desktop (or open a new Codex CLI session) to activate all changes.
 | Command | Purpose |
 | :--- | :--- |
 | `npm run install:omni` | Patch gateway, configure Codex, restart gateway, and run `doctor` (`--skip-doctor`, `--no-patch`) |
-| `npm run patch` | Apply the gateway `v6` patch (optional `--gateway-dir <path>`) |
-| `npm run patch:check` | Verify `v6` patch markers and `src/omni-gateway-addon.cjs` installation |
+| `npm run patch` | Apply the gateway `v7` patch (optional `--gateway-dir <path>`) |
+| `npm run patch:check` | Verify `v7` patch markers and `src/omni-gateway-addon.cjs` installation |
 | `npm run patch:revert` | Restore `.omni-orig` backups and remove `src/omni-gateway-addon.cjs` |
 | `npm run setup` | Configure Codex catalog & config (`--dry-run`, `--uninstall`, `--rebuild-catalog`) |
 | `npm run setup:rebuild` | Rebuild a consolidated `antigravity-models.json` from the live gateway |
@@ -196,6 +196,9 @@ CLI bin aliases: `codex-antigravity-omni-mcp`, `codex-antigravity-omni-install`,
 | `ANTIGRAVITY_OMNI_FAST_MODEL` | `gemini-helium` | Fast triage model |
 | `ANTIGRAVITY_OMNI_IMAGE_MODEL` | `gemini-nano-banana-3` | Default image generation/editing model |
 | `ANTIGRAVITY_OMNI_CACHE_DIR` | `~/.antigravity-gateway/omni-media` | Main-context media hydration cache directory |
+| `ANTIGRAVITY_OMNI_MAX_TOOL_IMAGES` | `3` (`0` disables pruning) | Latest tool screenshots retained in transit (prevents Computer Use snowballing) |
+| `ANTIGRAVITY_OMNI_MAX_IMAGE_BYTES` | `3670016` (3.5 MiB, `0` disables) | Threshold above which a single image is auto-transcoded to JPEG |
+| `ANTIGRAVITY_OMNI_MAX_IMAGE_DIM` | `2048` (range `512`–`4096`) | Max image dimension when compressing oversized images |
 | `ANTIGRAVITY_OMNI_MAX_WAIT_ROUNDS` | `4` (min `1`) | Max silent retry rounds on temporary 429 cooldown |
 | `ANTIGRAVITY_OMNI_MAX_WAIT_SECONDS` | `180` (min `10`) | Max wait duration (seconds) per cooldown round |
 | `ANTIGRAVITY_DOCTOR_MODEL` | `gemini-helium` | Model used by `npm run doctor` |

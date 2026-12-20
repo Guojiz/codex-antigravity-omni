@@ -10,13 +10,14 @@ const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..');
 const ADDON_PATH = path.join(REPO_ROOT, 'src', 'omni-gateway-addon.cjs');
 
-export const MARKER = '/* codex-antigravity-omni-patch-v6 */';
+export const MARKER = '/* codex-antigravity-omni-patch-v7 */';
 export const LEGACY_MARKERS = [
   '/* codex-antigravity-omni-patch-v1 */',
   '/* codex-antigravity-omni-patch-v2 */',
   '/* codex-antigravity-omni-patch-v3 */',
   '/* codex-antigravity-omni-patch-v4 */',
-  '/* codex-antigravity-omni-patch-v5 */'
+  '/* codex-antigravity-omni-patch-v5 */',
+  '/* codex-antigravity-omni-patch-v6 */'
 ];
 
 function parseArgs(argv) {
@@ -117,22 +118,22 @@ export function patchGatewayEntry(content, { addonRequirePath = './src/omni-gate
       from: `const REQUEST_TIMEOUT = Number(process.env.ANTIGRAVITY_GATEWAY_TIMEOUT_MS || 300000);`,
       to: `const REQUEST_TIMEOUT = Number(process.env.ANTIGRAVITY_GATEWAY_TIMEOUT_MS || 900000);`
     },
-    // 2. Expose audio modality & keep safe compressed image detail default (prevents multi-turn 4K PNG payload bloat)
+    // 2. Expose audio modality & original image detail (protected by CUA rolling screenshot pruning & 3.5MB auto-compress)
     {
       name: 'modalities',
       from: `input_modalities: supportsImages ? ['text', 'image'] : ['text'],`,
       to: `input_modalities: ['text', ...(supportsImages ? ['image'] : []), ...(supportsAudio ? ['audio'] : [])],`
     },
     {
-      name: 'image_detail_safe_default',
+      name: 'image_detail_original',
       from: `supports_image_detail_original: supportsImages && upstream?.supportsImageDetailOriginal === true,`,
-      to: `supports_image_detail_original: false,`
+      to: `supports_image_detail_original: supportsImages,`
     },
-    // 2.5. Hydrate main-context media refs from omni-media cache into tool_result.media
+    // 2.5. Optimize CUA tool screenshots (rolling window + 3.5MB auto-compress) & hydrate main-context media refs
     {
       name: 'omni_media_hydrate',
       from: `    const resolved = await MEDIA_STORE.resolveNormalized(normalized, { scope: mediaScope, signal });`,
-      to: `    const resolved = await MEDIA_STORE.resolveNormalized(normalized, { scope: mediaScope, signal });\n    OMNI_ADDON.hydrateOmniMediaRefs(resolved, { gatewayLog });`
+      to: `    OMNI_ADDON.pruneToolImages(normalized, { gatewayLog });\n    const resolved = await MEDIA_STORE.resolveNormalized(normalized, { scope: mediaScope, signal });\n    await OMNI_ADDON.optimizeToolImages(resolved, { gatewayLog });\n    OMNI_ADDON.hydrateOmniMediaRefs(resolved, { gatewayLog });`
     },
     // 3. Seamless cooldown wait queue in runTurn (holds SSE keep-alive instead of failing with 429)
     {
@@ -222,7 +223,7 @@ function run() {
       const content = fs.readFileSync(f.filePath, 'utf8');
       const patched = content.includes(MARKER);
       if (!patched) allPatched = false;
-      console.log(`${patched ? '[PATCHED v6]' : LEGACY_MARKERS.some((m) => content.includes(m)) ? '[OUTDATED]' : '[UNPATCHED]'} ${f.name} (${f.filePath})`);
+      console.log(`${patched ? '[PATCHED v7]' : LEGACY_MARKERS.some((m) => content.includes(m)) ? '[OUTDATED]' : '[UNPATCHED]'} ${f.name} (${f.filePath})`);
     }
     if (!fs.existsSync(installedAddonPath)) {
       allPatched = false;
@@ -250,7 +251,7 @@ function run() {
     return;
   }
 
-  // Apply mode: if upgrading from v1–v5, start cleanly from .omni-orig backup
+  // Apply mode: if upgrading from v1–v6, start cleanly from .omni-orig backup
   const snapshots = files.map((f) => {
     const current = fs.readFileSync(f.filePath, 'utf8');
     const base = LEGACY_MARKERS.some((m) => current.includes(m)) && fs.existsSync(f.backupPath)
@@ -267,7 +268,7 @@ function run() {
 
     for (const f of snapshots) {
       if (f.current.includes(MARKER)) {
-        console.log(`[ALREADY PATCHED v6] ${f.name}`);
+        console.log(`[ALREADY PATCHED v7] ${f.name}`);
         continue;
       }
       const result = f.patcher(f.base);
@@ -276,9 +277,9 @@ function run() {
       }
       fs.writeFileSync(f.filePath, result.content, 'utf8');
       verifyJsSyntax(f.filePath);
-      console.log(`[PATCHED v6 + VERIFIED] ${f.name}`);
+      console.log(`[PATCHED v7 + VERIFIED] ${f.name}`);
     }
-    console.log('\nGateway v6 patch applied successfully (audio_url + safe image detail default + 256MB cap + cooldown wait queue + 900s anti-408 timeouts + /v1/codex-usage + main-context omni media hydration).');
+    console.log('\nGateway v7 patch applied successfully (audio_url + original-detail CUA screenshots with rolling-window pruning & 3.5MB auto-compress + 256MB cap + cooldown wait queue + 900s anti-408 timeouts + /v1/codex-usage + main-context omni media hydration).');
   } catch (err) {
     console.error(`Patch failed: ${err.message}. Rolling back...`);
     for (const f of snapshots) {

@@ -1,6 +1,6 @@
 # Architecture & Protocol Deep Dive
 
-This document explains **why** `codex-antigravity-omni` (v1.3.0) is designed the way it is, how it achieves Antigravity-parity multimodal fidelity inside OpenAI Codex `0.179.0`, and where the hard protocol boundaries remain.
+This document explains **why** `codex-antigravity-omni` (v1.4.0) is designed the way it is, how it achieves Antigravity-parity multimodal fidelity inside OpenAI Codex `0.179.0`, and where the hard protocol boundaries remain.
 
 ---
 
@@ -34,7 +34,7 @@ Because Codex `0.179.0` cannot attach `input_video` or `input_file` directly—a
                     ▼                             ▼
 ┌─────────────────────────────────┐  ┌───────────────────────────────┐
 │  antigravity-gateway (patched)  │  │  gemini-omnimodal MCP server  │
-│  marker: omni-patch-v6          │  │  src/mcp-server.mjs (v1.3.0)  │
+│  marker: omni-patch-v7          │  │  src/mcp-server.mjs (v1.4.0)  │
 │  addon:  src/omni-gateway-      │  │                               │
 │          addon.cjs              │  │  Main-context injection (4):  │
 │                                 │  │   • load_video   (≤ 12 MB)    │
@@ -64,7 +64,7 @@ Because Codex `0.179.0` cannot attach `input_video` or `input_file` directly—a
 
 ---
 
-## 3. Main-Context Hydration Lifecycle (`v6`)
+## 3. Main-Context Hydration Lifecycle (`v7`)
 
 When a user asks Codex to "load this video / PDF into the conversation":
 
@@ -95,9 +95,9 @@ Unlike video and PDF, Codex `0.179.0` *does* understand MCP `AudioContent`. `loa
 
 ---
 
-## 4. Portable Gateway Patch `v6`
+## 4. Portable Gateway Patch `v7`
 
-`scripts/patch-gateway.mjs` applies an idempotent, marker-guarded patch (`/* codex-antigravity-omni-patch-v6 */`):
+`scripts/patch-gateway.mjs` applies an idempotent, marker-guarded patch (`/* codex-antigravity-omni-patch-v7 */`):
 
 - **Self-contained addon copy**: copies `src/omni-gateway-addon.cjs` directly into `<gateway>/src/omni-gateway-addon.cjs` and verifies it with `node --check`. No runtime dependency back to this repo remains inside the gateway.
 - **Clean upgrade & rollback**: recognizes legacy markers `v1`–`v5` and starts from `.omni-orig` backups when upgrading. `--revert` restores `.omni-orig` for both `src/multimedia.js` and `antigravity-gateway.js`, verifies syntax with `node --check`, and removes `src/omni-gateway-addon.cjs`. On any patch failure mid-run, snapshots are restored automatically.
@@ -109,15 +109,19 @@ Unlike video and PDF, Codex `0.179.0` *does* understand MCP `AudioContent`. `loa
      - Raises `PROMPT_BYTE_LIMIT` default from `64 MB` to `256 MB` (`ANTIGRAVITY_GATEWAY_PROMPT_BYTE_LIMIT` / `ANTIGRAVITY_GATEWAY_CONTEXT_LIMIT`).
      - Raises `REQUEST_TIMEOUT` default from `300_000` ms to `900_000` ms (`ANTIGRAVITY_GATEWAY_TIMEOUT_MS`).
      - Exposes `audio` in `input_modalities` when `supportsAudio` is true.
-     - Sets `supports_image_detail_original: false` intentionally (also enforced by `scripts/setup-codex.mjs`) to prevent multi-turn 4K PNG payload bloat.
+     - Enables `supports_image_detail_original: supportsImages` (also synced by `scripts/setup-codex.mjs`) for pixel-sharp Computer Use screenshots, paired with `OMNI_ADDON.pruneToolImages(normalized, { gatewayLog })` before `MEDIA_STORE.resolveNormalized(...)` and async `await OMNI_ADDON.optimizeToolImages(resolved, { gatewayLog })` after it (rolling-window pruning + >3.5 MiB cached auto-JPEG compression).
      - Invokes `OMNI_ADDON.hydrateOmniMediaRefs(resolved, { gatewayLog })` after media resolution.
      - Wraps both primary `pool.send(...)` and search-resume `pool.send(...)` calls in `OMNI_ADDON.sendWithCooldownWait(...)`.
      - Adds loopback-only `GET /v1/codex-usage` ahead of the `/dashboard` route handler.
      - Sets `server.requestTimeout = REQUEST_TIMEOUT + 30000` (930s default), `server.headersTimeout = 120000`, and `server.keepAliveTimeout = 120000`.
 
-### Why `supports_image_detail_original: false` Is Intentional
+### Computer Use Screenshot Optimization (`optimizeToolImages` + Original Detail)
 
-While raising gateway limits from 64 MB to 256 MB eliminates TCP 408 deadlocks on heavy threads, leaving `supports_image_detail_original: true` causes Codex to resend full uncompressed 4K PNGs across every subsequent turn in a long UI/design session. Setting it to `false` keeps multi-turn context payloads bounded and fast. When full-fidelity inspection or editing of specific image files is needed, `inspect_media_batch` and `edit_image_file` send the original local file bytes directly.
+In Codex `unified-computer-use` (`cua_repl`), `@oai/sky` explicitly requests `detail: "original"` so the model can read small UI labels and aim pixel coordinates accurately. Globally forcing `supports_image_detail_original: false` avoids 4K PNG bloat but downscales Computer Use screenshots.
+
+Starting in **v1.4.0 (patch `v7`)**, `OMNI_ADDON.pruneToolImages` + async `OMNI_ADDON.optimizeToolImages` solve both sides cleanly at the gateway transport layer without mutating Codex's local rollout history:
+1. **Pre-resolution rolling-window pruning (`pruneToolImages`)**: runs on `normalized` **before** `MEDIA_STORE.resolveNormalized(...)` so dropped screenshots are never decoded or counted against `maxTotalBytes`. Walks messages from newest to oldest, retaining only the latest **3** `tool_result` image attachments (`ANTIGRAVITY_OMNI_MAX_TOOL_IMAGES`), keeping `resultSegments` in sync, and replacing older tool screenshots with a compact text notice. Non-image tool media (audio/video/PDF) and user-uploaded images are never pruned.
+2. **Async cached single-image protection (`optimizeToolImages`)**: runs asynchronously after `MEDIA_STORE.resolveNormalized(...)` with a bounded in-memory LRU cache (32 entries keyed by SHA-256 + max dimension) so repeated turns never stall concurrent SSE streams. Any retained image exceeding **3.5 MiB** (`ANTIGRAVITY_OMNI_MAX_IMAGE_BYTES`) is transcoded off-thread to JPEG (quality 85, max edge `2048px`) via native macOS `sips` or `ffmpeg` fallback inside a private `0o700` temp directory. Normal 1080p/window screenshots pass through untouched at full clarity.
 
 ---
 
@@ -194,4 +198,4 @@ The following capabilities are **intentionally out of scope** because of client 
 2. **Veo video generation**: not exposed through the local gateway API.
 3. **Standalone TTS synthesis**: no dedicated text-to-speech synthesis endpoint is integrated here.
 4. **Upstream reasoning summaries**: visibility of chain-of-thought/reasoning summaries depends entirely on what the upstream gateway and model API emit.
-5. **Native `input_video` / `video_read` in Codex binary**: Codex `0.179.0` lacks those client schema types; main-context video/PDF works reliably through our `load_video`/`load_document` + `v6` gateway hydration layer instead.
+5. **Native `input_video` / `video_read` in Codex binary**: Codex `0.179.0` lacks those client schema types; main-context video/PDF works reliably through our `load_video`/`load_document` + `v7` gateway hydration layer instead.
