@@ -73,6 +73,7 @@ export async function listModels({ timeoutMs = 15000 } = {}) {
   const res = await fetch(`${baseUrl}/v1/models`, {
     method: 'GET',
     headers: buildHeaders(apiKey),
+    redirect: 'error',
     signal: AbortSignal.timeout(timeoutMs)
   });
   const text = await res.text();
@@ -105,6 +106,7 @@ export async function callResponses({
     method: 'POST',
     headers: buildHeaders(apiKey, { 'content-type': 'application/json' }),
     body: JSON.stringify(payload),
+    redirect: 'error',
     signal: AbortSignal.timeout(timeoutMs)
   });
 
@@ -162,6 +164,7 @@ export async function callGoogleSearch({
       'anthropic-version': '2023-06-01'
     }),
     body: JSON.stringify(payload),
+    redirect: 'error',
     signal: AbortSignal.timeout(timeoutMs)
   });
 
@@ -214,6 +217,7 @@ export async function callImageGeneration({
       size,
       response_format: 'b64_json'
     }),
+    redirect: 'error',
     signal: AbortSignal.timeout(timeoutMs)
   });
 
@@ -262,6 +266,7 @@ export async function callImageEdit({
     method: 'POST',
     headers: buildHeaders(apiKey),
     body: form,
+    redirect: 'error',
     signal: AbortSignal.timeout(timeoutMs)
   });
 
@@ -291,6 +296,7 @@ export async function getQuotaUsage({ timeoutMs = 10000 } = {}) {
   const res = await fetch(`${baseUrl}/v1/codex-usage`, {
     method: 'GET',
     headers: buildHeaders(apiKey),
+    redirect: 'error',
     signal: AbortSignal.timeout(timeoutMs)
   });
   const text = await res.text();

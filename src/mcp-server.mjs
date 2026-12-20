@@ -12,7 +12,8 @@ import {
   getQuotaUsage
 } from './gateway-client.mjs';
 import {
-  expandUserPath,
+  assertSafeImageOutputPath,
+  assertValidImageBuffer,
   prepareAudio,
   prepareDocument,
   prepareGenericMedia,
@@ -477,13 +478,14 @@ async function handleToolCall(name, args = {}) {
     }
 
     case 'generate_image_file': {
-      const outPath = expandUserPath(args.output_path);
+      const outPath = assertSafeImageOutputPath(args.output_path);
       const res = await callImageGeneration({
         prompt: String(args.prompt),
         model: args.model || DEFAULT_IMAGE_MODEL,
         aspectRatio: args.aspect_ratio || '1:1'
       });
       const buf = Buffer.from(res.base64, 'base64');
+      assertValidImageBuffer(buf);
       fs.mkdirSync(path.dirname(outPath), { recursive: true });
       fs.writeFileSync(outPath, buf);
       return {
@@ -502,7 +504,7 @@ async function handleToolCall(name, args = {}) {
     }
 
     case 'edit_image_file': {
-      const outPath = expandUserPath(args.output_path);
+      const outPath = assertSafeImageOutputPath(args.output_path);
       const refPaths = Array.isArray(args.image_paths) ? args.image_paths : [];
       if (!refPaths.length || refPaths.length > 3) {
         throw new Error('image_paths must contain 1 to 3 image file paths.');
@@ -518,6 +520,7 @@ async function handleToolCall(name, args = {}) {
         aspectRatio: args.aspect_ratio || null
       });
       const buf = Buffer.from(res.base64, 'base64');
+      assertValidImageBuffer(buf);
       fs.mkdirSync(path.dirname(outPath), { recursive: true });
       fs.writeFileSync(outPath, buf);
       return {
@@ -538,6 +541,7 @@ async function handleToolCall(name, args = {}) {
     case 'inspect_media_batch': {
       const paths = Array.isArray(args.paths) ? args.paths : [];
       if (!paths.length) throw new Error('paths must contain at least one file.');
+      if (paths.length > 8) throw new Error('paths may contain at most 8 files.');
       const perFileBudgetMb = Math.max(8, Math.floor(48 / paths.length));
       const prepared = [];
       try {

@@ -208,7 +208,7 @@ async function compressOversizedImage(item, { maxSingleImageBytes, maxDimension 
     if (!converted) {
       try {
         await execFileAsync(findFfmpegBinary(), [
-          '-y', '-protocol_whitelist', 'file', '-i', inPath,
+          '-nostdin', '-y', '-protocol_whitelist', 'file', '-i', inPath,
           '-vf', `scale='min(${safeDim},iw)':'min(${safeDim},ih)':force_original_aspect_ratio=decrease`,
           '-q:v', '4',
           '-frames:v', '1',
@@ -586,6 +586,11 @@ function maskEmail(raw, fallback) {
   const domain = s.slice(at + 1);
   const visible = local.length <= 3 ? local.slice(0, 1) : local.slice(0, 2);
   return `${visible}***@${domain}`;
+}
+
+function opaqueAccountId(rawId, providerType = 'antigravity') {
+  const digest = crypto.createHash('sha256').update(`${providerType}:${String(rawId || '')}`).digest('hex').slice(0, 12);
+  return `acct_${digest}`;
 }
 
 function isLoopbackHostHeader(hostHeader) {
@@ -1851,7 +1856,7 @@ function buildCodexUsagePayload({
         ...Object.values(acc.modelCooldowns || {}).map((t) => (Number(t) || 0) - now)
       );
       accountsOut.push({
-        id: acc.id,
+        id: opaqueAccountId(acc.id, acc.providerType || 'antigravity'),
         label: maskEmail(acc.email, acc.id),
         provider_type: acc.providerType || 'antigravity',
         plan: snap?.plan || acc.providerType || 'antigravity',

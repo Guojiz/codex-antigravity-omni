@@ -37,9 +37,20 @@ function chooseNodeBinary() {
   return process.execPath;
 }
 
+function formatGxuDisplayName(slug) {
+  const base = String(slug || '').replace(/-g$/, '');
+  const match = base.match(/^gemini-(\d+(?:\.\d+)?)-([a-z0-9]+)$/i);
+  if (match) {
+    const name = match[2].charAt(0).toUpperCase() + match[2].slice(1).toLowerCase();
+    return `Gemini ${name} (GXU)`;
+  }
+  return `${base} (GXU)`;
+}
+
 function normalizeModelCapabilities(m) {
   let audioAdded = false;
   let originalImageDetailSet = false;
+  let gxuEnabled = false;
   if (m.supports_audio === true) {
     const mods = Array.isArray(m.input_modalities) ? [...m.input_modalities] : ['text'];
     if (!mods.includes('audio')) {
@@ -52,7 +63,33 @@ function normalizeModelCapabilities(m) {
     m.supports_image_detail_original = true;
     originalImageDetailSet = true;
   }
-  return { audioAdded, originalImageDetailSet };
+  const slug = String(m.slug || '');
+  const isGxuModel = m.upstream_provider === 'gemini' || /^gemini-.*-g$/i.test(slug);
+  if (isGxuModel) {
+    const isEffortAlias = /-(low|medium|high|xhigh)-g$/i.test(slug);
+    if (isEffortAlias) {
+      if (m.visibility !== 'hide') {
+        m.visibility = 'hide';
+        gxuEnabled = true;
+      }
+    } else {
+      if (m.visibility !== 'list') {
+        m.visibility = 'list';
+        gxuEnabled = true;
+      }
+      const desiredName = formatGxuDisplayName(slug);
+      if (!m.display_name || m.display_name === slug) {
+        m.display_name = desiredName;
+        gxuEnabled = true;
+      }
+      const gxuDesc = 'Independent Gemini GXU quota pool via Antigravity Gateway (text & tools only).';
+      if (!m.description || m.description === 'Model provided through the local Antigravity Gateway.') {
+        m.description = gxuDesc;
+        gxuEnabled = true;
+      }
+    }
+  }
+  return { audioAdded, originalImageDetailSet, gxuEnabled };
 }
 
 async function buildFreshCatalogFromGateway() {
@@ -138,16 +175,18 @@ async function updateModelCatalog(codexHome, { dryRun, rebuildCatalog }) {
   const models = Array.isArray(data.models) ? data.models : [];
   let audioAdded = 0;
   let originalImageDetailCount = 0;
+  let gxuEnabledCount = 0;
 
   for (const m of models) {
     if (!m || typeof m !== 'object') continue;
     const res = normalizeModelCapabilities(m);
     if (res.audioAdded) audioAdded++;
     if (res.originalImageDetailSet) originalImageDetailCount++;
+    if (res.gxuEnabled) gxuEnabledCount++;
   }
 
-  console.log(`[MODEL CATALOG] ${catalogPath}: audio modality added=${audioAdded}, original image detail enabled=${originalImageDetailCount}.`);
-  if (!dryRun && (audioAdded > 0 || originalImageDetailCount > 0)) {
+  console.log(`[MODEL CATALOG] ${catalogPath}: audio modality added=${audioAdded}, original image detail enabled=${originalImageDetailCount}, gxu updated=${gxuEnabledCount}.`);
+  if (!dryRun && (audioAdded > 0 || originalImageDetailCount > 0 || gxuEnabledCount > 0)) {
     const backup = `${catalogPath}.omni-orig`;
     if (!fs.existsSync(backup)) fs.writeFileSync(backup, raw, 'utf8');
     fs.writeFileSync(catalogPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
@@ -170,7 +209,10 @@ function updateCodexConfig(codexHome, { dryRun, uninstall }) {
 
   if (uninstall) {
     console.log(`[CONFIG] Removing [mcp_servers.gemini-omnimodal] from ${configPath}`);
-    if (!dryRun) fs.writeFileSync(configPath, `${next}\n`, 'utf8');
+    if (!dryRun) {
+      fs.writeFileSync(configPath, `${next}\n`, { encoding: 'utf8', mode: 0o600 });
+      try { fs.chmodSync(configPath, 0o600); } catch { /* ignore */ }
+    }
     return;
   }
 
@@ -218,7 +260,8 @@ function updateCodexConfig(codexHome, { dryRun, uninstall }) {
   if (!dryRun) {
     const backup = `${configPath}.omni-orig`;
     if (!fs.existsSync(backup)) fs.writeFileSync(backup, raw, { encoding: 'utf8', mode: 0o600 });
-    fs.writeFileSync(configPath, next, 'utf8');
+    fs.writeFileSync(configPath, next, { encoding: 'utf8', mode: 0o600 });
+    try { fs.chmodSync(configPath, 0o600); } catch { /* ignore */ }
   }
 }
 

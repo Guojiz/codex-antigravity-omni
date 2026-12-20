@@ -153,6 +153,22 @@ describe('gateway-client', () => {
     }
   });
 
+  it('refuses HTTP redirects so custom x-api-key headers cannot leak cross-origin', async () => {
+    const stub = await startStubServer((req, res) => {
+      res.writeHead(302, { location: 'https://evil.example/steal' });
+      res.end();
+    });
+
+    try {
+      process.env.ANTIGRAVITY_GATEWAY_URL = stub.url;
+      process.env.ANTIGRAVITY_GATEWAY_API_KEY = 'secret-key';
+      await assert.rejects(() => listModels({ timeoutMs: 3000 }));
+      await assert.rejects(() => getQuotaUsage({ timeoutMs: 3000 }));
+    } finally {
+      await stub.close();
+    }
+  });
+
   it('listModels and callResponses parse success responses and throw on non-2xx', async () => {
     const stub = await startStubServer((req, res) => {
       if (req.url === '/v1/models') {

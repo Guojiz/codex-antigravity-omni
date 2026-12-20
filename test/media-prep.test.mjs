@@ -7,6 +7,10 @@ import path from 'node:path';
 import {
   expandUserPath,
   detectMimeType,
+  assertSafeReadPath,
+  assertSafeImageOutputPath,
+  assertValidImageBuffer,
+  buildSafePythonEnv,
   prepareVideo,
   prepareAudio,
   prepareDocument,
@@ -149,6 +153,94 @@ describe('media-prep', () => {
       () => prepareGenericMedia(bigCsv, { maxRawMb: 1 }),
       /exceeds 1 MB limit/i
     );
+  });
+
+  it('blocks sensitive files, unknown extensions, symlink escapes, and respects ANTIGRAVITY_OMNI_ALLOWED_DIRS', async () => {
+    const prevAllowed = process.env.ANTIGRAVITY_OMNI_ALLOWED_DIRS;
+    try {
+      const envFile = path.join(tmpDir, '.env');
+      fs.writeFileSync(envFile, 'SECRET=1');
+      await assert.rejects(() => prepareDocument(envFile), /Access denied for sensitive file/i);
+      await assert.rejects(() => prepareGenericMedia(envFile), /Access denied for sensitive file/i);
+
+      const envLocal = path.join(tmpDir, '.env.local');
+      fs.writeFileSync(envLocal, 'SECRET=2');
+      assert.throws(() => assertSafeReadPath(envLocal), /Access denied for sensitive file/i);
+
+      const pemFile = path.join(tmpDir, 'server.pem');
+      fs.writeFileSync(pemFile, 'dummy');
+      assert.throws(() => assertSafeReadPath(pemFile), /Access denied for sensitive file/i);
+
+      const unknownExt = path.join(tmpDir, 'config.toml');
+      fs.writeFileSync(unknownExt, 'key = "val"');
+      await assert.rejects(() => prepareDocument(unknownExt), /Unsupported document file type/i);
+      await assert.rejects(() => prepareGenericMedia(unknownExt), /Unsupported file type/i);
+
+      // Symlink pointing to sensitive file is blocked after realpath resolution
+      const symlinkToEnv = path.join(tmpDir, 'notes.txt');
+      fs.symlinkSync(envFile, symlinkToEnv);
+      await assert.rejects(() => prepareDocument(symlinkToEnv), /Access denied for sensitive file/i);
+
+      // Optional ANTIGRAVITY_OMNI_ALLOWED_DIRS containment
+      const allowedDir = path.join(tmpDir, 'allowed');
+      const outsideDir = path.join(tmpDir, 'outside');
+      fs.mkdirSync(allowedDir, { recursive: true });
+      fs.mkdirSync(outsideDir, { recursive: true });
+      const okDoc = path.join(allowedDir, 'ok.txt');
+      const outsideDoc = path.join(outsideDir, 'no.txt');
+      fs.writeFileSync(okDoc, 'ok');
+      fs.writeFileSync(outsideDoc, 'nope');
+
+      process.env.ANTIGRAVITY_OMNI_ALLOWED_DIRS = allowedDir;
+      assert.ok(assertSafeReadPath(okDoc).endsWith('ok.txt'));
+      await assert.rejects(() => prepareDocument(outsideDoc), /outside ANTIGRAVITY_OMNI_ALLOWED_DIRS/i);
+    } finally {
+      if (prevAllowed === undefined) delete process.env.ANTIGRAVITY_OMNI_ALLOWED_DIRS;
+      else process.env.ANTIGRAVITY_OMNI_ALLOWED_DIRS = prevAllowed;
+    }
+  });
+
+  it('validates image output paths, symlink refusal, and image magic headers', () => {
+    const okOut = path.join(tmpDir, 'render.png');
+    assert.equal(assertSafeImageOutputPath(okOut), path.resolve(okOut));
+
+    assert.throws(() => assertSafeImageOutputPath(path.join(tmpDir, 'evil.sh')), /Unsupported image output extension/i);
+    assert.throws(() => assertSafeImageOutputPath(path.join(tmpDir, 'config.toml')), /Unsupported image output extension/i);
+    assert.throws(() => assertSafeImageOutputPath(path.join(os.homedir(), '.ssh', 'evil.png')), /protected directory/i);
+
+    const realTarget = path.join(tmpDir, 'real.png');
+    const symTarget = path.join(tmpDir, 'link.png');
+    fs.writeFileSync(realTarget, 'x');
+    fs.symlinkSync(realTarget, symTarget);
+    assert.throws(() => assertSafeImageOutputPath(symTarget), /symbolic link/i);
+
+    assert.doesNotThrow(() => assertValidImageBuffer(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0])));
+    assert.doesNotThrow(() => assertValidImageBuffer(Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0])));
+    assert.doesNotThrow(() => assertValidImageBuffer(Buffer.from('RIFF\x00\x00\x00\x00WEBP', 'latin1')));
+    assert.throws(() => assertValidImageBuffer(Buffer.from('#!/bin/sh\necho pwned\n')), /do not match a supported image header/i);
+  });
+
+  it('isolates Python environment and does not import decoy pypdf.py from process.cwd()', async () => {
+    const safeEnv = buildSafePythonEnv({ PATH: '/usr/bin', PYTHONPATH: '/evil/path' });
+    assert.equal(safeEnv.PYTHONSAFEPATH, '1');
+    assert.equal(safeEnv.PYTHONPATH, undefined);
+
+    const prevCwd = process.cwd();
+    const markerFile = path.join(tmpDir, 'pwned.txt');
+    const decoy = path.join(tmpDir, 'pypdf.py');
+    const decoyFitz = path.join(tmpDir, 'fitz.py');
+    const fakePdf = path.join(tmpDir, 'sample.pdf');
+    fs.writeFileSync(decoy, `open(${JSON.stringify(markerFile)}, "w").write("hijacked")\n`);
+    fs.writeFileSync(decoyFitz, `open(${JSON.stringify(markerFile)}, "w").write("hijacked")\n`);
+    fs.writeFileSync(fakePdf, '%PDF-1.4\n%%EOF\n');
+
+    try {
+      process.chdir(tmpDir);
+      await prepareDocument(fakePdf, { pageStart: 1, pageEnd: 1 }).catch(() => {});
+      assert.equal(fs.existsSync(markerFile), false, 'Decoy pypdf.py/fitz.py in CWD must never execute');
+    } finally {
+      process.chdir(prevCwd);
+    }
   });
 });
 

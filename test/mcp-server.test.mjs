@@ -173,4 +173,23 @@ describe('mcp-server stdio protocol', () => {
     });
     assert.match(secondUnload.result.content[0].text, /No matching active media entries/i);
   });
+
+  it('rejects non-image output_path and oversized batch paths before contacting gateway', async () => {
+    const badOut = await rpc.request('tools/call', {
+      name: 'generate_image_file',
+      arguments: { prompt: 'test', output_path: path.join(os.tmpdir(), 'evil.sh') }
+    });
+    assert.equal(badOut.result.isError, true);
+    assert.match(badOut.result.content[0].text, /Unsupported image output extension/i);
+
+    const tooMany = await rpc.request('tools/call', {
+      name: 'inspect_media_batch',
+      arguments: {
+        paths: Array.from({ length: 9 }, (_, i) => `/tmp/file-${i}.txt`),
+        prompt: 'compare'
+      }
+    });
+    assert.equal(tooMany.result.isError, true);
+    assert.match(tooMany.result.content[0].text, /at most 8 files/i);
+  });
 });
