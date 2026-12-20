@@ -1,5 +1,6 @@
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -566,7 +567,21 @@ describe('omni-gateway-addon: optimizeToolImages', () => {
     }
   });
 
-  it('compresses oversized single PNG images into smaller JPEGs and caches repeated turns', async () => {
+  it('compresses oversized single PNG images into smaller JPEGs and caches repeated turns', async (t) => {
+    const hasSips = process.platform === 'darwin' && fs.existsSync('/usr/bin/sips');
+    const hasFfmpeg = (() => {
+      for (const bin of ['/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg', '/usr/bin/ffmpeg', 'ffmpeg']) {
+        try {
+          execFileSync(bin, ['-version'], { stdio: 'ignore', timeout: 3000 });
+          return true;
+        } catch { /* try next */ }
+      }
+      return false;
+    })();
+    if (!hasSips && !hasFfmpeg) {
+      t.skip('Neither macOS sips nor ffmpeg is available in this environment');
+      return;
+    }
     const bigPng = makeSyntheticPng(256, 256);
     assert.ok(bigPng.length > 50 * 1024);
 
