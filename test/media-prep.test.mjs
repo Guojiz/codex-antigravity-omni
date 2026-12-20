@@ -10,6 +10,7 @@ import {
   assertSafeReadPath,
   assertSafeImageOutputPath,
   assertValidImageBuffer,
+  writeImageFileSafely,
   buildSafePythonEnv,
   prepareVideo,
   prepareAudio,
@@ -218,6 +219,11 @@ describe('media-prep', () => {
     assert.doesNotThrow(() => assertValidImageBuffer(Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0])));
     assert.doesNotThrow(() => assertValidImageBuffer(Buffer.from('RIFF\x00\x00\x00\x00WEBP', 'latin1')));
     assert.throws(() => assertValidImageBuffer(Buffer.from('#!/bin/sh\necho pwned\n')), /do not match a supported image header/i);
+
+    const validPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+    writeImageFileSafely(okOut, validPng);
+    assert.deepEqual(fs.readFileSync(okOut), validPng);
+    assert.throws(() => writeImageFileSafely(symTarget, validPng), /symbolic link/i);
   });
 
   it('isolates Python environment and does not import decoy pypdf.py from process.cwd()', async () => {

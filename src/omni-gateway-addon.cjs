@@ -596,18 +596,14 @@ function opaqueAccountId(rawId, providerType = 'antigravity') {
 function isLoopbackHostHeader(hostHeader) {
   const raw = String(hostHeader || '').trim().toLowerCase();
   if (!raw) return true;
-  let hostname = raw;
-  if (hostname.startsWith('[')) {
-    const end = hostname.indexOf(']');
-    if (end < 0) return false;
-    hostname = hostname.slice(1, end);
-  } else {
-    const colon = hostname.lastIndexOf(':');
-    if (colon > -1 && hostname.indexOf(':') === colon) {
-      hostname = hostname.slice(0, colon);
-    }
+  if (raw === '::1') return true;
+  const match = raw.match(/^(?:\[::1\]|localhost|127\.0\.0\.1)(?::(\d{1,5}))?$/);
+  if (!match) return false;
+  if (match[1] !== undefined) {
+    const port = Number(match[1]);
+    return Number.isInteger(port) && port >= 1 && port <= 65535;
   }
-  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1';
+  return true;
 }
 
 function isLoopbackAddress(addr) {

@@ -386,6 +386,11 @@ describe('omni-gateway-addon: buildCodexUsagePayload', () => {
     const labels = payload.omni.accounts.map((a) => a.label);
     assert.deepEqual(labels, ['al***@example.com', 'b***@example.com', 'acc3', 'acc4']);
     assert.ok(payload.omni.accounts[1].cooldown_seconds > 0);
+    for (const acc of payload.omni.accounts) {
+      assert.match(acc.id, /^acct_[a-f0-9]{12}$/);
+      assert.notEqual(acc.id, 'acc1');
+      assert.notEqual(acc.id, 'acc2');
+    }
 
     // Concurrency & usage
     assert.deepEqual(payload.omni.concurrency, { active: 2, max: 12, queued: 3 });
@@ -819,6 +824,10 @@ describe('omni-gateway-addon: isSafeLocalRequest (DNS rebinding & CSRF guard)', 
     assert.equal(isSafeLocalRequest({ socket: { remoteAddress: '127.0.0.1' }, headers: { host: '127.0.0.1:9897' } }, allowLoopback), true);
     assert.equal(isSafeLocalRequest({ socket: { remoteAddress: '::1' }, headers: { host: 'localhost:9897', origin: 'http://localhost:3000' } }, allowLoopback), true);
     assert.equal(isSafeLocalRequest({ socket: { remoteAddress: '127.0.0.1' }, headers: { host: 'evil.example:9897' } }, allowLoopback), false);
+    assert.equal(isSafeLocalRequest({ socket: { remoteAddress: '127.0.0.1' }, headers: { host: '[::1]evil.com' } }, allowLoopback), false);
+    assert.equal(isSafeLocalRequest({ socket: { remoteAddress: '127.0.0.1' }, headers: { host: 'localhost:notaport' } }, allowLoopback), false);
+    assert.equal(isSafeLocalRequest({ socket: { remoteAddress: '127.0.0.1' }, headers: { host: '127.0.0.1:99999' } }, allowLoopback), false);
+    assert.equal(isSafeLocalRequest({ socket: { remoteAddress: '::1' }, headers: { host: '[::1]:9897' } }, allowLoopback), true);
     assert.equal(isSafeLocalRequest({ socket: { remoteAddress: '127.0.0.1' }, headers: { host: '127.0.0.1:9897', origin: 'https://evil.example' } }, allowLoopback), false);
     assert.equal(isSafeLocalRequest({ socket: { remoteAddress: '127.0.0.1' }, headers: { host: '127.0.0.1:9897', 'sec-fetch-site': 'cross-site' } }, allowLoopback), false);
     assert.equal(isSafeLocalRequest({ socket: { remoteAddress: '10.0.0.5' }, headers: { host: '127.0.0.1:9897' } }, allowLoopback), false);

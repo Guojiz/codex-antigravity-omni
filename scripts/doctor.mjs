@@ -342,7 +342,7 @@ async function main() {
     const init = await mcp.request('initialize', {
       protocolVersion: '2025-03-26',
       capabilities: {},
-      clientInfo: { name: 'doctor', version: '1.4.1' }
+      clientInfo: { name: 'doctor', version: '1.5.0' }
     });
     const toolsList = await mcp.request('tools/list', {});
     const toolNames = (toolsList.tools || []).map((t) => t.name);

@@ -13,18 +13,18 @@ import {
 } from './gateway-client.mjs';
 import {
   assertSafeImageOutputPath,
-  assertValidImageBuffer,
   prepareAudio,
   prepareDocument,
   prepareGenericMedia,
   prepareImageForEdit,
-  prepareVideo
+  prepareVideo,
+  writeImageFileSafely
 } from './media-prep.mjs';
 import { saveOmniMedia, unloadOmniMedia } from './omni-media-cache.mjs';
 
 const SERVER_INFO = {
   name: 'gemini-omnimodal',
-  version: '1.4.1'
+  version: '1.5.0'
 };
 
 const TOOLS = [
@@ -485,9 +485,7 @@ async function handleToolCall(name, args = {}) {
         aspectRatio: args.aspect_ratio || '1:1'
       });
       const buf = Buffer.from(res.base64, 'base64');
-      assertValidImageBuffer(buf);
-      fs.mkdirSync(path.dirname(outPath), { recursive: true });
-      fs.writeFileSync(outPath, buf);
+      writeImageFileSafely(outPath, buf);
       return {
         content: [
           {
@@ -520,9 +518,7 @@ async function handleToolCall(name, args = {}) {
         aspectRatio: args.aspect_ratio || null
       });
       const buf = Buffer.from(res.base64, 'base64');
-      assertValidImageBuffer(buf);
-      fs.mkdirSync(path.dirname(outPath), { recursive: true });
-      fs.writeFileSync(outPath, buf);
+      writeImageFileSafely(outPath, buf);
       return {
         content: [
           {

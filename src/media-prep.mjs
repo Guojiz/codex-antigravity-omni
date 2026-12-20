@@ -220,6 +220,26 @@ export function assertValidImageBuffer(buf) {
   }
 }
 
+export function writeImageFileSafely(outPath, buf) {
+  assertValidImageBuffer(buf);
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | (fs.constants.O_NOFOLLOW || 0);
+  let fd;
+  try {
+    fd = fs.openSync(outPath, flags, 0o600);
+    fs.writeFileSync(fd, buf);
+  } catch (err) {
+    if (err && err.code === 'ELOOP') {
+      throw new Error('Refusing to overwrite a symbolic link.');
+    }
+    throw err;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
 export function buildSafePythonEnv(baseEnv = process.env) {
   const env = { ...baseEnv, PYTHONSAFEPATH: '1' };
   delete env.PYTHONPATH;
@@ -262,7 +282,7 @@ export async function probeMedia(filePath) {
       '-print_format', 'json',
       '-show_format',
       '-show_streams',
-      filePath
+      '-i', filePath
     ], { timeout: 20000, maxBuffer: 4 * 1024 * 1024 });
     const parsed = JSON.parse(stdout);
     const streams = parsed.streams || [];
