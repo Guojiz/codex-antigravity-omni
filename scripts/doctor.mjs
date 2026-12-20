@@ -6,7 +6,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { callResponses, getQuotaUsage, listModels } from '../src/gateway-client.mjs';
-import { findBinary } from '../src/media-prep.mjs';
+import { buildSafePythonEnv, findBinary } from '../src/media-prep.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -122,7 +122,8 @@ function writePureNodePdf(outPath) {
 }
 
 function createFixtures(dir) {
-  fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try { fs.chmodSync(dir, 0o700); } catch { /* ignore on restricted filesystems */ }
   const ffmpeg = findBinary('ffmpeg');
   const python = findBinary(process.platform === 'win32' ? 'python' : 'python3');
 
@@ -156,7 +157,9 @@ function createFixtures(dir) {
   let pngCreated = false;
   try {
     execFileSync(python, ['-c', `
-import sys
+import os, sys
+cwd = os.getcwd()
+sys.path = [p for p in sys.path if p not in ('', cwd)]
 from PIL import Image, ImageDraw, ImageFont
 w, h = 640, 360
 img = Image.new("RGB", (w, h), (18, 52, 130))
@@ -173,7 +176,7 @@ if font is None:
     font = ImageFont.load_default()
 draw.text((120, 135), "OMNI-742", fill=(255, 255, 255), font=font)
 img.save(sys.argv[1])
-`, pngFrame], { stdio: 'pipe', timeout: 10000 });
+`, pngFrame], { stdio: 'pipe', timeout: 10000, cwd: dir, env: buildSafePythonEnv() });
     pngCreated = fs.existsSync(pngFrame);
   } catch {
     pngCreated = false;
@@ -262,7 +265,7 @@ async function main() {
   // 1. Gateway patch check
   try {
     execFileSync(process.execPath, [PATCH_SCRIPT, '--check'], { stdio: 'pipe' });
-    record('Gateway patch', true, 'v8 patch verified (audio_url + CUA original-detail, rolling pruning & ::browser-complete rescue/phase + 256MB cap + cooldown queue + hydration + /v1/codex-usage)');
+    record('Gateway patch', true, 'v9 patch verified (cross-model signature fixes + quota-reset hold/auto-resume + /v1/codex-recovery + DNS-rebinding guard + v8 omni-modal & CUA)');
   } catch {
     record('Gateway patch', false, 'Gateway is not patched yet');
   }
@@ -282,8 +285,9 @@ async function main() {
   // 2.5. Gateway /v1/codex-usage check
   try {
     const { data: usage } = await getQuotaUsage();
-    const ok = Boolean(usage && usage.omni && Array.isArray(usage.omni.groups));
-    record('Gateway /v1/codex-usage', ok, `plan=${usage?.plan_type || 'unknown'} groups=${usage?.omni?.groups?.length ?? 0}`);
+    const rec = usage?.omni?.quota_recovery;
+    const ok = Boolean(usage && usage.omni && Array.isArray(usage.omni.groups) && rec && typeof rec.enabled === 'boolean');
+    record('Gateway /v1/codex-usage', ok, `plan=${usage?.plan_type || 'unknown'} groups=${usage?.omni?.groups?.length ?? 0} auto_resume=${rec?.enabled ? 'on' : 'off'} waiting=${rec?.waiting_count ?? 0}`);
   } catch (err) {
     record('Gateway /v1/codex-usage', false, err.message);
   }
@@ -308,7 +312,8 @@ async function main() {
     record('Codex config', false, err.message);
   }
 
-  const tmpDir = path.join(os.tmpdir(), `codex-antigravity-omni-doctor-${Date.now()}`);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-antigravity-omni-doctor-'));
+  try { fs.chmodSync(tmpDir, 0o700); } catch { /* ignore on restricted filesystems */ }
   const fixtures = createFixtures(tmpDir);
   const mcp = new McpStdioClient(MCP_PATH);
 
@@ -337,7 +342,7 @@ async function main() {
     const init = await mcp.request('initialize', {
       protocolVersion: '2025-03-26',
       capabilities: {},
-      clientInfo: { name: 'doctor', version: '1.4.1' }
+      clientInfo: { name: 'doctor', version: '1.5.0' }
     });
     const toolsList = await mcp.request('tools/list', {});
     const toolNames = (toolsList.tools || []).map((t) => t.name);

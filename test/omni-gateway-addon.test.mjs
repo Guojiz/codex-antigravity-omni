@@ -10,6 +10,18 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const addonPath = require.resolve('../src/omni-gateway-addon.cjs');
 const {
+  SKIP_THOUGHT_SIGNATURE_VALIDATOR,
+  sanitizeDirectRequestContents,
+  isSafeLocalRequest,
+  extractCodexSessionMeta,
+  classifyQuotaError,
+  startQuotaRecovery,
+  stopQuotaRecovery,
+  checkQuotaRecoveryNow,
+  recordSessionSuccess,
+  getQuotaRecoveryStatus,
+  handleCodexRecoveryRoute,
+  resetQuotaRecoveryForTests,
   hydrateOmniMediaRefs,
   pruneToolImages,
   optimizeToolImages,
@@ -374,6 +386,11 @@ describe('omni-gateway-addon: buildCodexUsagePayload', () => {
     const labels = payload.omni.accounts.map((a) => a.label);
     assert.deepEqual(labels, ['al***@example.com', 'b***@example.com', 'acc3', 'acc4']);
     assert.ok(payload.omni.accounts[1].cooldown_seconds > 0);
+    for (const acc of payload.omni.accounts) {
+      assert.match(acc.id, /^acct_[a-f0-9]{12}$/);
+      assert.notEqual(acc.id, 'acc1');
+      assert.notEqual(acc.id, 'acc2');
+    }
 
     // Concurrency & usage
     assert.deepEqual(payload.omni.concurrency, { active: 2, max: 12, queued: 3 });
@@ -749,5 +766,478 @@ describe('omni-gateway-addon: CUA ::browser-complete protocol compatibility', ()
     wrappedCua('::browser-');
     wrappedCua('complete{title="Done"}\n\nFinal answer');
     assert.deepEqual(cuaChunks, []);
+  });
+});
+
+describe('omni-gateway-addon: sanitizeDirectRequestContents (cross-model signature compatibility)', () => {
+  it('adds skip_thought_signature_validator to unsigned Gemini functionCalls while preserving signed ones', () => {
+    const logs = [];
+    const contents = [
+      { role: 'user', parts: [{ text: 'run shell' }] },
+      {
+        role: 'model',
+        parts: [
+          { text: 'internal thought', thought: true },
+          { functionCall: { id: 'toolu_from_claude', name: 'exec_command', args: { cmd: 'ls' } } },
+          { functionCall: { id: 'call_from_gemini', name: 'exec_command', args: { cmd: 'pwd' } }, thoughtSignature: 'real_sig_123' }
+        ]
+      }
+    ];
+
+    const out = sanitizeDirectRequestContents(contents, 'gemini-4-neon-high', { gatewayLog: (m) => logs.push(m) });
+    assert.equal(out[1].parts.length, 3);
+    assert.equal(out[1].parts[0].thought, true);
+    assert.equal(out[1].parts[1].thoughtSignature, SKIP_THOUGHT_SIGNATURE_VALIDATOR);
+    assert.equal(out[1].parts[2].thoughtSignature, 'real_sig_123');
+    assert.equal(logs.length, 1);
+    assert.match(logs[0], /补齐 1 个跨模型历史 functionCall/);
+  });
+
+  it('drops unsigned thought blocks and Gemini bypass sentinels for Claude targets while keeping signed thinking', () => {
+    const logs = [];
+    const contents = [
+      {
+        role: 'model',
+        parts: [
+          { text: 'unsigned thinking from bug', thought: true },
+          { text: 'signed claude thinking', thought: true, thoughtSignature: 'EqoBCvalidSig' },
+          { functionCall: { id: 'call_1', name: 'exec_command', args: {} }, thoughtSignature: SKIP_THOUGHT_SIGNATURE_VALIDATOR },
+          { text: 'visible reply' }
+        ]
+      }
+    ];
+
+    const out = sanitizeDirectRequestContents(contents, 'claude-sonnet-5-5-high', { gatewayLog: (m) => logs.push(m) });
+    assert.equal(out[0].parts.length, 3);
+    assert.equal(out[0].parts[0].text, 'signed claude thinking');
+    assert.equal(out[0].parts[0].thoughtSignature, 'EqoBCvalidSig');
+    assert.equal(out[0].parts[1].thoughtSignature, undefined);
+    assert.equal(out[0].parts[2].text, 'visible reply');
+    assert.equal(logs.length, 1);
+    assert.match(logs[0], /清理 1 个缺少 signature 的历史 thinking 块/);
+  });
+});
+
+describe('omni-gateway-addon: isSafeLocalRequest (DNS rebinding & CSRF guard)', () => {
+  it('accepts loopback requests and rejects spoofed Host, cross-site Origin, or Sec-Fetch-Site', () => {
+    const allowLoopback = { allows: (ip) => ip === '127.0.0.1' || ip === '::1' };
+    assert.equal(isSafeLocalRequest({ socket: { remoteAddress: '127.0.0.1' }, headers: { host: '127.0.0.1:9897' } }, allowLoopback), true);
+    assert.equal(isSafeLocalRequest({ socket: { remoteAddress: '::1' }, headers: { host: 'localhost:9897', origin: 'http://localhost:3000' } }, allowLoopback), true);
+    assert.equal(isSafeLocalRequest({ socket: { remoteAddress: '127.0.0.1' }, headers: { host: 'evil.example:9897' } }, allowLoopback), false);
+    assert.equal(isSafeLocalRequest({ socket: { remoteAddress: '127.0.0.1' }, headers: { host: '[::1]evil.com' } }, allowLoopback), false);
+    assert.equal(isSafeLocalRequest({ socket: { remoteAddress: '127.0.0.1' }, headers: { host: 'localhost:notaport' } }, allowLoopback), false);
+    assert.equal(isSafeLocalRequest({ socket: { remoteAddress: '127.0.0.1' }, headers: { host: '127.0.0.1:99999' } }, allowLoopback), false);
+    assert.equal(isSafeLocalRequest({ socket: { remoteAddress: '::1' }, headers: { host: '[::1]:9897' } }, allowLoopback), true);
+    assert.equal(isSafeLocalRequest({ socket: { remoteAddress: '127.0.0.1' }, headers: { host: '127.0.0.1:9897', origin: 'https://evil.example' } }, allowLoopback), false);
+    assert.equal(isSafeLocalRequest({ socket: { remoteAddress: '127.0.0.1' }, headers: { host: '127.0.0.1:9897', 'sec-fetch-site': 'cross-site' } }, allowLoopback), false);
+    assert.equal(isSafeLocalRequest({ socket: { remoteAddress: '10.0.0.5' }, headers: { host: '127.0.0.1:9897' } }, allowLoopback), false);
+  });
+});
+
+describe('omni-gateway-addon: quota auto-recovery (in-flight wait + persistent auto-resume)', () => {
+  let tmpDir;
+  let stateFile;
+
+  beforeEach(() => {
+    resetQuotaRecoveryForTests();
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omni-recovery-test-'));
+    stateFile = path.join(tmpDir, 'omni-quota-recovery.json');
+  });
+
+  afterEach(() => {
+    resetQuotaRecoveryForTests();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('holds in-flight account_quota_protected request and wakes immediately when quota recovers', async () => {
+    let protectedFlag = true;
+    let remaining5h = 0.08;
+    const resetTime = new Date(Date.now() + 120_000).toISOString();
+    const modelCooldowns = new Map([['gemini-4-neon-high', Date.now() + 120_000]]);
+    const accountEntry = {
+      account: { id: 'acc1', email: 'u@example.com', enabled: true },
+      healthState: 'available',
+      cooldownUntil: 0,
+      modelCooldowns
+    };
+
+    const pool = {
+      entries: new Map([['acc1', accountEntry]]),
+      status: () => [{ id: 'acc1', email: 'u@example.com', providerType: 'antigravity', healthState: 'available', cooldownUntil: 0 }],
+      attempts: 0,
+      async send() {
+        this.attempts += 1;
+        if (protectedFlag) {
+          const err = new Error('暂无满足条件的账号：Gemini 5 小时额度低于 10% 或周额度低于 5% 的账号已受保护');
+          err.status = 429;
+          err.code = 'account_quota_protected';
+          throw err;
+        }
+        return { ok: true, attempts: this.attempts };
+      }
+    };
+
+    const qm = {
+      peek: () => ({
+        plan: 'g1-ultra-tier',
+        groups: [{
+          id: 'gemini',
+          displayName: 'Gemini Models',
+          available: !protectedFlag,
+          buckets: [
+            { id: 'gemini-5h', window: '5h', remainingFraction: remaining5h, resetTime },
+            { id: 'gemini-weekly', window: 'weekly', remainingFraction: 0.5, resetTime: new Date(Date.now() + 86400_000).toISOString() }
+          ]
+        }]
+      }),
+      protection: () => ({ protected: protectedFlag, fiveHour: { protected: protectedFlag, resetTime } }),
+      async refreshAccount() {
+        return this.peek();
+      }
+    };
+
+    startQuotaRecovery({ accountPool: pool, quotaManager: qm, stateFilePath: stateFile, staggerMs: 0 });
+
+    setTimeout(async () => {
+      protectedFlag = false;
+      remaining5h = 1.0;
+      await checkQuotaRecoveryNow({ forceRefresh: true });
+    }, 40);
+
+    const res = await sendWithCooldownWait(pool, { messages: [] }, 'gemini-4-neon-high', {}, {
+      quotaManager: qm,
+      maxQuotaWaitSeconds: 600
+    });
+
+    assert.deepEqual(res, { ok: true, attempts: 2 });
+    assert.equal(modelCooldowns.has('gemini-4-neon-high'), false);
+    assert.equal(buildCodexUsagePayload({}).omni.cooldown_waiters.length, 0);
+  });
+
+  it('persists long-reset interrupted session without model degradation and auto-resumes with original model on recovery', async () => {
+    let claudeRemaining = 0;
+    const reset3h = new Date(Date.now() + 3 * 3600_000).toISOString();
+    const resumedCalls = [];
+    const threadId = '01a2917f-2379-7ea3-b78b-3af6f63bd870';
+
+    const pool = {
+      entries: new Map([['acc1', {
+        account: { id: 'acc1', email: 'u@example.com', enabled: true },
+        healthState: 'available',
+        cooldownUntil: 0,
+        modelCooldowns: new Map([['claude-opus-5-5-high', Date.now() + 3 * 3600_000]])
+      }]]),
+      status: () => [{ id: 'acc1', email: 'u@example.com', providerType: 'antigravity', healthState: 'available', cooldownUntil: 0 }],
+      async send() {
+        const err = new Error('Antigravity 上游请求失败：Resource has been exhausted (e.g. check quota).');
+        err.status = 429;
+        err.code = 'direct_upstream_error';
+        throw err;
+      }
+    };
+
+    const qm = {
+      peek: () => ({
+        plan: 'g1-ultra-tier',
+        groups: [
+          {
+            id: 'gemini',
+            displayName: 'Gemini Models',
+            available: true,
+            buckets: [
+              { id: 'gemini-5h', window: '5h', remainingFraction: 1, resetTime: reset3h },
+              { id: 'gemini-weekly', window: 'weekly', remainingFraction: 0.5, resetTime: reset3h }
+            ]
+          },
+          {
+            id: '3p',
+            displayName: 'Claude and GPT models',
+            available: claudeRemaining > 0,
+            buckets: [
+              { id: '3p-5h', window: '5h', remainingFraction: claudeRemaining, resetTime: reset3h },
+              { id: '3p-weekly', window: 'weekly', remainingFraction: 0.5, resetTime: reset3h }
+            ]
+          }
+        ]
+      }),
+      protection: () => ({ protected: false }),
+      async refreshAccount() { return this.peek(); }
+    };
+
+    startQuotaRecovery({
+      accountPool: pool,
+      quotaManager: qm,
+      stateFilePath: stateFile,
+      staggerMs: 0,
+      threadLookup: (id) => ({ id, cwd: '/tmp', archived: false, source: 'vscode', title: 'Test Thread' }),
+      resumeRunner: async (entry, meta) => {
+        resumedCalls.push({ threadId: entry.threadId, model: entry.model, effort: entry.reasoningEffort, group: entry.quotaGroup, cwd: meta?.cwd });
+      }
+    });
+
+    const omniSession = extractCodexSessionMeta(
+      { headers: { 'session_id': threadId, 'user-agent': 'Codex_Desktop/0.179.0' } },
+      { model: 'claude-opus-5-5', reasoning: { effort: 'high' } },
+      { tools: [{ name: 'a' }, { name: 'b' }, { name: 'c' }, { name: 'd' }] },
+      { clientLabel: 'Codex_Desktop/0.179.0' }
+    );
+    assert.equal(omniSession.isMainConversation, true);
+
+    // Long 3h reset exceeds in-flight wait cap -> immediately throws and enqueues for persistent auto-resume
+    await assert.rejects(
+      () => sendWithCooldownWait(pool, { messages: [] }, 'claude-opus-5-5-high', {}, {
+        quotaManager: qm,
+        omniSession,
+        maxQuotaWaitSeconds: 600
+      }),
+      /Resource has been exhausted/
+    );
+
+    // Persisted to disk with 0600 permissions; Gemini being available must NOT trigger model downgrade
+    assert.equal(fs.existsSync(stateFile), true);
+    await checkQuotaRecoveryNow({ forceRefresh: true });
+    assert.equal(resumedCalls.length, 0);
+    assert.equal(getQuotaRecoveryStatus().waiting_count, 1);
+
+    // Simulate gateway restart -> persisted waiting session is reloaded
+    stopQuotaRecovery();
+    startQuotaRecovery({
+      accountPool: pool,
+      quotaManager: qm,
+      stateFilePath: stateFile,
+      staggerMs: 0,
+      threadLookup: (id) => ({ id, cwd: '/tmp', archived: false, source: 'vscode', title: 'Test Thread' }),
+      resumeRunner: async (entry, meta) => {
+        resumedCalls.push({ threadId: entry.threadId, model: entry.model, effort: entry.reasoningEffort, group: entry.quotaGroup, cwd: meta?.cwd });
+      }
+    });
+    assert.equal(getQuotaRecoveryStatus().waiting_count, 1);
+
+    // Now 3p quota resets -> auto-resume fires with EXACT original model (claude-opus-5-5, high)
+    claudeRemaining = 1.0;
+    await checkQuotaRecoveryNow({ forceRefresh: true });
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.equal(resumedCalls.length, 1);
+    assert.deepEqual(resumedCalls[0], {
+      threadId,
+      model: 'claude-opus-5-5',
+      effort: 'high',
+      group: '3p',
+      cwd: '/tmp'
+    });
+    assert.equal(getQuotaRecoveryStatus().pending_sessions[0].status, 'resumed');
+    assert.equal(pool.entries.get('acc1').modelCooldowns.has('claude-opus-5-5-high'), false);
+  });
+
+  it('skips auto-resume when user already resumed the thread manually (recordSessionSuccess)', async () => {
+    let gemRemaining = 0.05;
+    const reset2h = new Date(Date.now() + 2 * 3600_000).toISOString();
+    const resumedCalls = [];
+    const threadId = '01a29237-cc0e-7b62-a9bb-9c9c24d911e0';
+
+    const pool = {
+      entries: new Map(),
+      status: () => [{ id: 'acc1', email: 'u@example.com', providerType: 'antigravity', healthState: 'available', cooldownUntil: 0 }],
+      async send() {
+        const err = new Error('quota protected');
+        err.status = 429;
+        err.code = 'account_quota_protected';
+        throw err;
+      }
+    };
+    const qm = {
+      peek: () => ({
+        plan: 'g1-ultra-tier',
+        groups: [{
+          id: 'gemini',
+          displayName: 'Gemini Models',
+          available: gemRemaining >= 0.10,
+          buckets: [{ id: 'gemini-5h', window: '5h', remainingFraction: gemRemaining, resetTime: reset2h }]
+        }]
+      }),
+      protection: () => ({ protected: gemRemaining < 0.10, fiveHour: { protected: gemRemaining < 0.10, resetTime: reset2h } }),
+      async refreshAccount() { return this.peek(); }
+    };
+
+    startQuotaRecovery({
+      accountPool: pool,
+      quotaManager: qm,
+      stateFilePath: stateFile,
+      staggerMs: 0,
+      resumeRunner: async (entry) => { resumedCalls.push(entry.threadId); }
+    });
+
+    const omniSession = { threadId, requestedModel: 'gemini-4-neon', reasoningEffort: 'high', isMainConversation: true };
+    await assert.rejects(() => sendWithCooldownWait(pool, {}, 'gemini-4-neon-high', {}, { quotaManager: qm, omniSession }));
+    assert.equal(getQuotaRecoveryStatus().waiting_count, 1);
+
+    // User manually resumed the thread
+    recordSessionSuccess(omniSession, 'gemini-4-neon-high');
+    assert.equal(getQuotaRecoveryStatus().waiting_count, 0);
+
+    gemRemaining = 1.0;
+    await checkQuotaRecoveryNow({ forceRefresh: true });
+    assert.equal(resumedCalls.length, 0);
+  });
+
+  it('handles /v1/codex-recovery GET and POST /config with loopback protection', async () => {
+    startQuotaRecovery({ stateFilePath: stateFile });
+    const responses = [];
+    const sendJson = (_res, code, body) => responses.push({ code, body });
+    const allow = { allows: (ip) => ip === '127.0.0.1' };
+
+    await handleCodexRecoveryRoute(
+      { method: 'GET', socket: { remoteAddress: '127.0.0.1' }, headers: { host: 'evil.com:9897' } },
+      {},
+      '/v1/codex-recovery',
+      { dashboardAccess: allow, sendJson }
+    );
+    assert.equal(responses[0].code, 403);
+
+    await handleCodexRecoveryRoute(
+      { method: 'GET', socket: { remoteAddress: '127.0.0.1' }, headers: { host: '127.0.0.1:9897' } },
+      {},
+      '/v1/codex-recovery',
+      { dashboardAccess: allow, sendJson }
+    );
+    assert.equal(responses[1].code, 200);
+    assert.equal(responses[1].body.enabled, true);
+
+    // Verify classifyQuotaError returns null for non-quota 400 error
+    assert.equal(classifyQuotaError({ status: 400, code: 'invalid_request', message: 'bad' }), null);
+  });
+});
+
+describe('omni-gateway-addon: quota recovery review regression guards', () => {
+  let tmpDir;
+  let stateFile;
+
+  beforeEach(() => {
+    resetQuotaRecoveryForTests();
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omni-reg-test-'));
+    stateFile = path.join(tmpDir, 'omni-quota-recovery.json');
+  });
+
+  afterEach(() => {
+    resetQuotaRecoveryForTests();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('ignores quarantined acc.state accounts and enforces 10%/5% reserve on gemini-gxu', () => {
+    const resetTime = new Date(Date.now() + 3600_000).toISOString();
+    const pool = {
+      providerType: 'gemini',
+      status: () => [
+        { id: 'bad1', email: 'bad@example.com', enabled: true, state: 'authentication_error' },
+        { id: 'gxu1', email: 'ok@example.com', enabled: true, state: 'quota_protected' }
+      ]
+    };
+    const qm = {
+      peek: (id) => ({
+        groups: [{
+          id: 'gemini-gxu',
+          displayName: 'Gemini GXU',
+          available: true,
+          buckets: [
+            { id: 'gemini-gxu-5h', window: '5h', remainingFraction: id === 'bad1' ? 1.0 : 0.06, resetTime },
+            { id: 'gemini-gxu-weekly', window: 'weekly', remainingFraction: 0.8, resetTime }
+          ]
+        }]
+      }),
+      protection: (id) => ({ protected: id === 'gxu1', fiveHour: { protected: id === 'gxu1', resetTime } })
+    };
+    const status = getQuotaRecoveryStatus({ accountPool: pool, quotaManager: qm });
+    assert.equal(status.groups['gemini-gxu'].available, false);
+    assert.equal(status.groups['gemini-gxu'].protected, true);
+  });
+
+  it('does not overwrite in-progress resuming entry or clear steady-state transient cooldowns', async () => {
+    const threadId = '01a2917f-2379-7ea3-b78b-3af6f63bd871';
+    const cooldownUntil = Date.now() + 60_000;
+    const modelCooldowns = new Map([['gemini-4-neon-high', cooldownUntil]]);
+    let resolveResume;
+    const pool = {
+      entries: new Map([['acc1', { account: { id: 'acc1', enabled: true }, healthState: 'available', cooldownUntil: 0, modelCooldowns }]]),
+      status: () => [{ id: 'acc1', email: 'u@example.com', enabled: true, state: 'available' }],
+      async send() {
+        const err = new Error('Resource has been exhausted');
+        err.status = 429;
+        throw err;
+      }
+    };
+    const qm = {
+      peek: () => ({
+        groups: [{
+          id: 'gemini',
+          available: true,
+          buckets: [
+            { id: 'gemini-5h', window: '5h', remainingFraction: 0.9, resetTime: new Date(Date.now() + 3600_000).toISOString() },
+            { id: 'gemini-weekly', window: 'weekly', remainingFraction: 0.9, resetTime: new Date(Date.now() + 86400_000).toISOString() }
+          ]
+        }]
+      }),
+      protection: () => ({ protected: false }),
+      async refreshAccount() { return this.peek(); }
+    };
+
+    startQuotaRecovery({
+      accountPool: pool,
+      quotaManager: qm,
+      stateFilePath: stateFile,
+      staggerMs: 0,
+      resumeRunner: () => new Promise((r) => { resolveResume = r; })
+    });
+
+    // Steady-state healthy poll must NOT wipe active transient modelCooldowns
+    await checkQuotaRecoveryNow({ forceRefresh: true });
+    assert.equal(modelCooldowns.get('gemini-4-neon-high'), cooldownUntil);
+
+    // Reject non-loopback LAN IP on /v1/codex-recovery even if dashboardAccess allows it
+    const resList = [];
+    const sendJson = (_res, code, body) => resList.push({ code, body });
+    await handleCodexRecoveryRoute(
+      { method: 'GET', socket: { remoteAddress: '192.168.1.50' }, headers: { host: '127.0.0.1:9897' } },
+      {},
+      '/v1/codex-recovery',
+      { dashboardAccess: { allows: () => true }, sendJson }
+    );
+    assert.equal(resList[0].code, 403);
+
+    // Reject malformed thread_id on POST /v1/codex-recovery/resume with 400
+    const { EventEmitter } = await import('node:events');
+    const fakeReq = Object.assign(new EventEmitter(), {
+      method: 'POST',
+      socket: { remoteAddress: '127.0.0.1' },
+      headers: { host: '127.0.0.1:9897' }
+    });
+    const routePromise = handleCodexRecoveryRoute(fakeReq, {}, '/v1/codex-recovery/resume', { dashboardAccess: { allows: () => true }, sendJson });
+    fakeReq.emit('data', Buffer.from(JSON.stringify({ thread_id: 'not-a-uuid' })));
+    fakeReq.emit('end');
+    await routePromise;
+    assert.equal(resList[1].code, 400);
+
+    // Verify resuming entry cannot be clobbered back to waiting_quota/attempts=0
+    const omniSession = { threadId, requestedModel: 'gemini-4-neon', reasoningEffort: 'high', isMainConversation: true };
+    // Manually enqueue then trigger resume so status becomes 'resuming'
+    const fakeReq2 = Object.assign(new EventEmitter(), {
+      method: 'POST',
+      socket: { remoteAddress: '127.0.0.1' },
+      headers: { host: '127.0.0.1:9897' }
+    });
+    // Simulate long-wait failure to enqueue
+    await assert.rejects(() => sendWithCooldownWait(pool, {}, 'gemini-4-neon-high', {}, { quotaManager: qm, omniSession, maxQuotaWaitSeconds: 1 }));
+    const resumeP = handleCodexRecoveryRoute(fakeReq2, {}, '/v1/codex-recovery/resume', { dashboardAccess: { allows: () => true }, sendJson });
+    fakeReq2.emit('data', Buffer.from(JSON.stringify({ thread_id: threadId })));
+    fakeReq2.emit('end');
+    await resumeP;
+    assert.equal(getQuotaRecoveryStatus().pending_sessions[0].status, 'resuming');
+    // Another 429 during the in-flight resumed run must keep status='resuming' and attempts=1
+    await assert.rejects(() => sendWithCooldownWait(pool, {}, 'gemini-4-neon-high', {}, { quotaManager: qm, omniSession, maxQuotaWaitSeconds: 1 }));
+    assert.equal(getQuotaRecoveryStatus().pending_sessions[0].status, 'resuming');
+    assert.equal(getQuotaRecoveryStatus().pending_sessions[0].attempts, 1);
+    resolveResume?.();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(getQuotaRecoveryStatus().pending_sessions[0].status, 'resumed');
   });
 });

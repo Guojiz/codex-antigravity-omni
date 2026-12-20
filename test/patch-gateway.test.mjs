@@ -8,6 +8,7 @@ import path from 'node:path';
 import {
   MARKER,
   patchMultimedia,
+  patchDirectProvider,
   patchGatewayEntry
 } from '../scripts/patch-gateway.mjs';
 
@@ -34,12 +35,11 @@ function buildModelInfo(supportsImages, supportsAudio, upstream) {
   };
 }
 
-async function runTurn(ctx) {
+async function runTurn(normalized, model, signal, { sessionId, routingKey, requestId, clientId, clientLabel, auxiliaryScope, nativeCompaction, nativeClientProfile, onDelta, onThinkingDelta, reuseConversation = false, mediaScope = '', publicBaseUrl = '' } = {}) {
   const {
-    MEDIA_STORE, normalized, mediaScope, signal, pool, prepared, upstreamModel,
-    onThinkingDelta, pending, sessionId, routingKey, requestId, clientId, clientLabel,
-    onAccountSelected, reuseConversation, taskScope, nativeClientProfile, gatewayLog
-  } = ctx;
+    MEDIA_STORE, pool, prepared, upstreamModel, pending, onAccountSelected, taskScope,
+    gatewayLog, GEMINI_ACCOUNT_POOL, GEMINI_QUOTA_MANAGER, QUOTA_MANAGER
+  } = {};
     const resolved = await MEDIA_STORE.resolveNormalized(normalized, { scope: mediaScope, signal });
   let raw = await pool.send(prepared.normalized, upstreamModel, {
       onThinkingDelta: normalized.includeThinking ? onThinkingDelta : undefined
@@ -66,7 +66,7 @@ async function handleResponses(ctx) {
   return body;
 }
 
-function handleRoute(req, res, route, deps) {
+async function handleRoute(req, res, route, deps) {
   const {
     DASHBOARD_ACCESS, sendJson, USAGE_STORE, ACCOUNT_POOL, QUOTA_MANAGER,
     GEMINI_ACCOUNT_POOL, GEMINI_QUOTA_MANAGER, requestSlots, uploadSlots,
@@ -78,7 +78,14 @@ function handleRoute(req, res, route, deps) {
   return false;
 }
 
-function configureServer(server) {
+function stopServices(QUOTA_MANAGER, GEMINI_QUOTA_MANAGER) {
+      QUOTA_MANAGER.stop();
+      GEMINI_QUOTA_MANAGER.stop();
+}
+
+function configureServer(server, QUOTA_MANAGER, GEMINI_QUOTA_MANAGER, ACCOUNT_POOL, GEMINI_ACCOUNT_POOL, CONFIG_DIR, gatewayLog) {
+  QUOTA_MANAGER.start();
+  GEMINI_QUOTA_MANAGER.start();
   server.requestTimeout = REQUEST_TIMEOUT + 10000;
   server.headersTimeout = 30000;
 }
@@ -96,7 +103,7 @@ function checkJsSyntax(code, ext = '.cjs') {
 }
 
 describe('patch-gateway', () => {
-  it('patchMultimedia applies v8 audio_url patch, stays valid JS, and is idempotent', () => {
+  it('patchMultimedia applies v9 audio_url patch, stays valid JS, and is idempotent', () => {
     const first = patchMultimedia(MULTIMEDIA_FIXTURE);
     assert.equal(first.changed, true);
     assert.equal(first.alreadyPatched, false);
@@ -118,7 +125,7 @@ describe('patch-gateway', () => {
     );
   });
 
-  it('patchGatewayEntry applies all v8 anchors, passes syntax check, and is idempotent', () => {
+  it('patchGatewayEntry applies all v9 anchors, passes syntax check, and is idempotent', () => {
     const first = patchGatewayEntry(GATEWAY_ENTRY_FIXTURE);
     assert.equal(first.changed, true);
     assert.equal(first.alreadyPatched, false);
@@ -139,7 +146,12 @@ describe('patch-gateway', () => {
     assert.ok(out.includes('OMNI_ADDON.prepareCuaResponsesBody(responsesResponse('));
     assert.ok(out.includes('...(message?.phase ? { phase: message.phase } : {})'));
     assert.equal((out.match(/OMNI_ADDON\.sendWithCooldownWait\(/g) || []).length, 2);
-    assert.equal((out.match(/, \{ gatewayLog \}\);/g) || []).length, 5);
+    assert.equal((out.match(/omniSession = null/g) || []).length, 1);
+    assert.ok(out.includes('OMNI_ADDON.extractCodexSessionMeta(req, payload, normalized, identity)'));
+    assert.ok(out.includes('OMNI_ADDON.isSafeLocalRequest(req, DASHBOARD_ACCESS)'));
+    assert.ok(out.includes("route === '/v1/codex-recovery'"));
+    assert.ok(out.includes('OMNI_ADDON.startQuotaRecovery('));
+    assert.ok(out.includes('OMNI_ADDON.stopQuotaRecovery();'));
     assert.ok(out.includes("route === '/v1/codex-usage'"));
     assert.ok(out.includes('server.requestTimeout = REQUEST_TIMEOUT + 30000;'));
     assert.ok(out.includes('server.headersTimeout = 120000;'));
@@ -158,5 +170,46 @@ describe('patch-gateway', () => {
 
     const broken = GATEWAY_ENTRY_FIXTURE.replace('server.headersTimeout = 30000;', 'server.headersTimeout = 999;');
     assert.throws(() => patchGatewayEntry(broken), /Could not find anchor "http_timeouts"/i);
+  });
+});
+
+const DIRECT_PROVIDER_FIXTURE = `'use strict';
+
+function* buildDirectRequestSteps(native, request, model, projectId, state, agentEnvelope) {
+  request.contents = native.context.contents;
+  return agentEnvelope({ ...request, model, project: projectId, state });
+}
+
+function consumeUpstreamValue(part, state, onThinkingDelta) {
+    if (typeof part.text === 'string') {
+      if (part.thought) {
+        state.thinking = (state.thinking || '') + part.text;
+        if (part.text) onThinkingDelta?.(part.text, part);
+      }
+    }
+}
+
+function recordHistory(state, model) {
+    const historyParts = [];
+    if (!state.calls.length && state.thinking) historyParts.push({ text: state.thinking, thought: true });
+    return historyParts;
+}
+`;
+
+describe('patch-gateway: patchDirectProvider', () => {
+  it('applies v9 cross-model signature fixes, passes syntax check, and is idempotent', () => {
+    const first = patchDirectProvider(DIRECT_PROVIDER_FIXTURE);
+    assert.equal(first.changed, true);
+    assert.equal(first.alreadyPatched, false);
+    assert.ok(first.content.includes(MARKER));
+    assert.ok(first.content.includes('native.context.contents = OMNI_ADDON.sanitizeDirectRequestContents(native.context.contents, model);'));
+    assert.ok(first.content.includes('state.thoughtSignature = part.thoughtSignature || part.thought_signature'));
+    assert.ok(first.content.includes('(!/claude/i.test(model) || state.thoughtSignature)'));
+    checkJsSyntax(first.content, '.cjs');
+
+    const second = patchDirectProvider(first.content);
+    assert.equal(second.changed, false);
+    assert.equal(second.alreadyPatched, true);
+    assert.equal(second.content, first.content);
   });
 });

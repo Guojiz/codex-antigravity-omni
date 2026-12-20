@@ -12,18 +12,19 @@ import {
   getQuotaUsage
 } from './gateway-client.mjs';
 import {
-  expandUserPath,
+  assertSafeImageOutputPath,
   prepareAudio,
   prepareDocument,
   prepareGenericMedia,
   prepareImageForEdit,
-  prepareVideo
+  prepareVideo,
+  writeImageFileSafely
 } from './media-prep.mjs';
 import { saveOmniMedia, unloadOmniMedia } from './omni-media-cache.mjs';
 
 const SERVER_INFO = {
   name: 'gemini-omnimodal',
-  version: '1.4.1'
+  version: '1.5.0'
 };
 
 const TOOLS = [
@@ -477,15 +478,14 @@ async function handleToolCall(name, args = {}) {
     }
 
     case 'generate_image_file': {
-      const outPath = expandUserPath(args.output_path);
+      const outPath = assertSafeImageOutputPath(args.output_path);
       const res = await callImageGeneration({
         prompt: String(args.prompt),
         model: args.model || DEFAULT_IMAGE_MODEL,
         aspectRatio: args.aspect_ratio || '1:1'
       });
       const buf = Buffer.from(res.base64, 'base64');
-      fs.mkdirSync(path.dirname(outPath), { recursive: true });
-      fs.writeFileSync(outPath, buf);
+      writeImageFileSafely(outPath, buf);
       return {
         content: [
           {
@@ -502,7 +502,7 @@ async function handleToolCall(name, args = {}) {
     }
 
     case 'edit_image_file': {
-      const outPath = expandUserPath(args.output_path);
+      const outPath = assertSafeImageOutputPath(args.output_path);
       const refPaths = Array.isArray(args.image_paths) ? args.image_paths : [];
       if (!refPaths.length || refPaths.length > 3) {
         throw new Error('image_paths must contain 1 to 3 image file paths.');
@@ -518,8 +518,7 @@ async function handleToolCall(name, args = {}) {
         aspectRatio: args.aspect_ratio || null
       });
       const buf = Buffer.from(res.base64, 'base64');
-      fs.mkdirSync(path.dirname(outPath), { recursive: true });
-      fs.writeFileSync(outPath, buf);
+      writeImageFileSafely(outPath, buf);
       return {
         content: [
           {
@@ -538,6 +537,7 @@ async function handleToolCall(name, args = {}) {
     case 'inspect_media_batch': {
       const paths = Array.isArray(args.paths) ? args.paths : [];
       if (!paths.length) throw new Error('paths must contain at least one file.');
+      if (paths.length > 8) throw new Error('paths may contain at most 8 files.');
       const perFileBudgetMb = Math.max(8, Math.floor(48 / paths.length));
       const prepared = [];
       try {
@@ -589,6 +589,17 @@ async function handleToolCall(name, args = {}) {
         lines.push(`**${g.display_name}**`);
         for (const b of g.buckets || []) {
           lines.push(`- ${b.label}: 剩余 **${b.remaining_percent.toFixed(1)}%**（${fmtSec(b.reset_after_seconds)}）`);
+        }
+        lines.push('');
+      }
+      const recovery = omni.quota_recovery;
+      if (recovery) {
+        const waiting = (recovery.pending_sessions || []).filter((s) => s.status === 'waiting_quota');
+        const resumed = (recovery.pending_sessions || []).filter((s) => s.status === 'resumed');
+        lines.push('**额度恢复自动续跑**');
+        lines.push(`- 自动续跑: **${recovery.enabled ? '已开启' : '已关闭'}** · 在线保活上限 \`${recovery.max_inflight_wait_seconds ?? 600}s\` · 等待恢复会话 \`${waiting.length}\` · 已自动恢复 \`${resumed.length}\``);
+        for (const s of waiting.slice(0, 5)) {
+          lines.push(`  - \`${s.thread_id.slice(0, 8)}\` (${s.model}, 额度组 \`${s.quota_group}\`)：等待额度重置${s.expected_reset_at ? `（预计 ${s.expected_reset_at}）` : ''}`);
         }
         lines.push('');
       }
