@@ -13,6 +13,10 @@ const {
   hydrateOmniMediaRefs,
   pruneToolImages,
   optimizeToolImages,
+  injectCuaProtocolGuard,
+  rescueBareBrowserComplete,
+  prepareCuaResponsesBody,
+  wrapResponsesDelta,
   sendWithCooldownWait,
   buildCodexUsagePayload
 } = require(addonPath);
@@ -636,5 +640,114 @@ describe('omni-gateway-addon: optimizeToolImages', () => {
     await optimizeToolImages(repeat, { maxToolImages: 3, maxSingleImageBytes: 20 * 1024, maxDimension: 1024 });
     assert.equal(repeat.messages[0].parts[0].media[0].mediaType, 'image/jpeg');
     assert.equal(repeat.messages[0].parts[0].media[0].data, item.data);
+  });
+});
+
+describe('omni-gateway-addon: CUA ::browser-complete protocol compatibility', () => {
+  it('injectCuaProtocolGuard injects once only when cua_repl is declared on responses protocol', () => {
+    const nonCua = { protocol: 'responses', system: 'base', tools: [{ name: 'exec_command' }] };
+    injectCuaProtocolGuard(nonCua);
+    assert.equal(nonCua.system, 'base');
+
+    const cuaReq = { protocol: 'responses', system: 'base', tools: [{ namespace: 'mcp__cua_repl', name: 'js' }] };
+    injectCuaProtocolGuard(cuaReq);
+    assert.match(cuaReq.system, /\[Browser Completion Protocol Compatibility\]/);
+    const afterFirst = cuaReq.system;
+    injectCuaProtocolGuard(cuaReq);
+    assert.equal(cuaReq.system, afterFirst);
+  });
+
+  it('prepareCuaResponsesBody splits leading ::browser-complete into commentary + final_answer and shifts annotations', () => {
+    const directive = '::browser-complete{title="Created cloud project"}';
+    const reply = 'Check https://example.com for details.';
+    const full = `${directive}\n\n${reply}`;
+    const urlIdx = full.indexOf('https://example.com');
+    const body = {
+      output: [{
+        id: 'msg_1',
+        type: 'message',
+        status: 'completed',
+        role: 'assistant',
+        content: [{
+          type: 'output_text',
+          text: full,
+          annotations: [{ type: 'url_citation', start_index: urlIdx, end_index: urlIdx + 19, url: 'https://example.com', title: 'Example' }]
+        }]
+      }]
+    };
+    prepareCuaResponsesBody(body);
+    assert.equal(body.output.length, 2);
+    assert.equal(body.output[0].phase, 'commentary');
+    assert.equal(body.output[0].content[0].text, directive);
+    assert.equal(body.output[1].phase, 'final_answer');
+    assert.equal(body.output[1].content[0].text, reply);
+    const ann = body.output[1].content[0].annotations[0];
+    assert.equal(reply.slice(ann.start_index, ann.end_index), 'https://example.com');
+  });
+
+  it('prepareCuaResponsesBody sets commentary phase when tool calls accompany a message', () => {
+    const body = {
+      output: [
+        { id: 'msg_1', type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: '::browser-complete{title="Done"}', annotations: [] }] },
+        { id: 'fc_1', type: 'function_call', name: 'exec_command', arguments: '{}' }
+      ]
+    };
+    prepareCuaResponsesBody(body);
+    assert.equal(body.output[0].phase, 'commentary');
+  });
+
+  it('rescueBareBrowserComplete runs one continuation when Gemini emits bare ::browser-complete with zero tool calls', async () => {
+    const calls = [];
+    const fakePool = {
+      async send(normalized, model, opts) {
+        calls.push({ normalized, model, opts });
+        return {
+          text: '',
+          toolCalls: [{ id: 'call_next', name: 'exec_command', arguments: { cmd: 'echo ok' } }],
+          usage: { input_tokens: 100, output_tokens: 20 }
+        };
+      }
+    };
+    const normalized = {
+      protocol: 'responses',
+      tools: [{ namespace: 'mcp__cua_repl', name: 'js' }],
+      messages: [{ role: 'user', text: 'do task', parts: [{ type: 'text', text: 'do task' }] }]
+    };
+    const raw = {
+      text: '::browser-complete{title="Created project"}',
+      toolCalls: [],
+      usage: { input_tokens: 50, output_tokens: 10 }
+    };
+    const logs = [];
+    const rescued = await rescueBareBrowserComplete({
+      pool: fakePool,
+      normalized,
+      prepared: { normalized },
+      upstreamModel: 'gemini-4-neon',
+      raw,
+      gatewayLog: (m) => logs.push(m),
+      combinedUsage: (a, b) => ({ input_tokens: (a?.input_tokens || 0) + (b?.input_tokens || 0) })
+    });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].opts.reuseConversation, false);
+    assert.equal(rescued.toolCalls.length, 1);
+    assert.equal(rescued.toolCalls[0].name, 'exec_command');
+    assert.equal(rescued.text, '::browser-complete{title="Created project"}');
+    assert.equal(rescued.usage.input_tokens, 150);
+    assert.match(logs[0], /Rescuing bare ::browser-complete/);
+  });
+
+  it('wrapResponsesDelta flushes normal text immediately and suppresses ::browser-complete prefix for clean finish split', () => {
+    const normalChunks = [];
+    const wrappedNormal = wrapResponsesDelta((c) => normalChunks.push(c));
+    wrappedNormal('Hello');
+    wrappedNormal(' world');
+    assert.deepEqual(normalChunks, ['Hello', ' world']);
+
+    const cuaChunks = [];
+    const wrappedCua = wrapResponsesDelta((c) => cuaChunks.push(c));
+    wrappedCua('::browser-');
+    wrappedCua('complete{title="Done"}\n\nFinal answer');
+    assert.deepEqual(cuaChunks, []);
   });
 });

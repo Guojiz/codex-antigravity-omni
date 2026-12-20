@@ -10,14 +10,15 @@ const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..');
 const ADDON_PATH = path.join(REPO_ROOT, 'src', 'omni-gateway-addon.cjs');
 
-export const MARKER = '/* codex-antigravity-omni-patch-v7 */';
+export const MARKER = '/* codex-antigravity-omni-patch-v8 */';
 export const LEGACY_MARKERS = [
   '/* codex-antigravity-omni-patch-v1 */',
   '/* codex-antigravity-omni-patch-v2 */',
   '/* codex-antigravity-omni-patch-v3 */',
   '/* codex-antigravity-omni-patch-v4 */',
   '/* codex-antigravity-omni-patch-v5 */',
-  '/* codex-antigravity-omni-patch-v6 */'
+  '/* codex-antigravity-omni-patch-v6 */',
+  '/* codex-antigravity-omni-patch-v7 */'
 ];
 
 function parseArgs(argv) {
@@ -133,7 +134,7 @@ export function patchGatewayEntry(content, { addonRequirePath = './src/omni-gate
     {
       name: 'omni_media_hydrate',
       from: `    const resolved = await MEDIA_STORE.resolveNormalized(normalized, { scope: mediaScope, signal });`,
-      to: `    OMNI_ADDON.pruneToolImages(normalized, { gatewayLog });\n    const resolved = await MEDIA_STORE.resolveNormalized(normalized, { scope: mediaScope, signal });\n    await OMNI_ADDON.optimizeToolImages(resolved, { gatewayLog });\n    OMNI_ADDON.hydrateOmniMediaRefs(resolved, { gatewayLog });`
+      to: `    OMNI_ADDON.injectCuaProtocolGuard(normalized);\n    OMNI_ADDON.pruneToolImages(normalized, { gatewayLog });\n    const resolved = await MEDIA_STORE.resolveNormalized(normalized, { scope: mediaScope, signal });\n    await OMNI_ADDON.optimizeToolImages(resolved, { gatewayLog });\n    OMNI_ADDON.hydrateOmniMediaRefs(resolved, { gatewayLog });`
     },
     // 3. Seamless cooldown wait queue in runTurn (holds SSE keep-alive instead of failing with 429)
     {
@@ -145,6 +146,22 @@ export function patchGatewayEntry(content, { addonRequirePath = './src/omni-gate
       name: 'cooldown_wait_search_resume',
       from: `raw = await pool.send(pending, upstreamModel, { signal, sessionId, routingKey, requestId, clientId, clientLabel,`,
       to: `raw = await OMNI_ADDON.sendWithCooldownWait(pool, pending, upstreamModel, { signal, sessionId, routingKey, requestId, clientId, clientLabel,`
+    },
+    // 3.5. Rescue bare ::browser-complete{...} premature turn termination & emit Responses API message phase
+    {
+      name: 'cua_bare_complete_rescue',
+      from: `    const initialUsage = raw.usage;`,
+      to: `    raw = await OMNI_ADDON.rescueBareBrowserComplete({ pool, normalized, prepared, upstreamModel, raw, sendOptions: { signal, sessionId, routingKey, requestId, clientId, clientLabel, mediaScope, onAccountSelected, ...taskScope, ...(nativeClientProfile ? { nativeClientProfile } : {}) }, gatewayLog, combinedUsage });\n    const initialUsage = raw.usage;`
+    },
+    {
+      name: 'responses_stream_phase',
+      from: `: { id: state.id, type: 'message', role: 'assistant', status: message?.status || body.status, content: [part] };`,
+      to: `: { id: state.id, type: 'message', role: 'assistant', status: message?.status || body.status, ...(message?.phase ? { phase: message.phase } : {}), content: [part] };`
+    },
+    {
+      name: 'responses_cua_phase_split',
+      from: `  try { result = await runTurnWithModelDiagnostic(normalized, model, signal, { ...identity, mediaScope: clientScope(req), publicBaseUrl: requestBaseUrl(req), onDelta: liveEmitter?.onDelta, onThinkingDelta: normalized.includeThinking ? liveEmitter?.onThinkingDelta : undefined }); } finally { stopHeartbeat?.(); }\n  const body = responsesResponse(normalized.model || model, result, responseId);`,
+      to: `  try { result = await runTurnWithModelDiagnostic(normalized, model, signal, { ...identity, mediaScope: clientScope(req), publicBaseUrl: requestBaseUrl(req), onDelta: OMNI_ADDON.wrapResponsesDelta(liveEmitter?.onDelta), onThinkingDelta: normalized.includeThinking ? liveEmitter?.onThinkingDelta : undefined }); } finally { stopHeartbeat?.(); }\n  const body = OMNI_ADDON.prepareCuaResponsesBody(responsesResponse(normalized.model || model, result, responseId));`
     },
     // 4. Add loopback-only /v1/codex-usage route right before /dashboard check
     {
@@ -223,7 +240,7 @@ function run() {
       const content = fs.readFileSync(f.filePath, 'utf8');
       const patched = content.includes(MARKER);
       if (!patched) allPatched = false;
-      console.log(`${patched ? '[PATCHED v7]' : LEGACY_MARKERS.some((m) => content.includes(m)) ? '[OUTDATED]' : '[UNPATCHED]'} ${f.name} (${f.filePath})`);
+      console.log(`${patched ? '[PATCHED v8]' : LEGACY_MARKERS.some((m) => content.includes(m)) ? '[OUTDATED]' : '[UNPATCHED]'} ${f.name} (${f.filePath})`);
     }
     if (!fs.existsSync(installedAddonPath)) {
       allPatched = false;
@@ -251,7 +268,7 @@ function run() {
     return;
   }
 
-  // Apply mode: if upgrading from v1–v6, start cleanly from .omni-orig backup
+  // Apply mode: if upgrading from v1–v7, start cleanly from .omni-orig backup
   const snapshots = files.map((f) => {
     const current = fs.readFileSync(f.filePath, 'utf8');
     const base = LEGACY_MARKERS.some((m) => current.includes(m)) && fs.existsSync(f.backupPath)
@@ -268,7 +285,7 @@ function run() {
 
     for (const f of snapshots) {
       if (f.current.includes(MARKER)) {
-        console.log(`[ALREADY PATCHED v7] ${f.name}`);
+        console.log(`[ALREADY PATCHED v8] ${f.name}`);
         continue;
       }
       const result = f.patcher(f.base);
@@ -277,9 +294,9 @@ function run() {
       }
       fs.writeFileSync(f.filePath, result.content, 'utf8');
       verifyJsSyntax(f.filePath);
-      console.log(`[PATCHED v7 + VERIFIED] ${f.name}`);
+      console.log(`[PATCHED v8 + VERIFIED] ${f.name}`);
     }
-    console.log('\nGateway v7 patch applied successfully (audio_url + original-detail CUA screenshots with rolling-window pruning & 3.5MB auto-compress + 256MB cap + cooldown wait queue + 900s anti-408 timeouts + /v1/codex-usage + main-context omni media hydration).');
+    console.log('\nGateway v8 patch applied successfully (audio_url + CUA original-detail & rolling pruning + ::browser-complete phase split & bare-completion rescue + 256MB cap + cooldown wait queue + 900s anti-408 timeouts + /v1/codex-usage + main-context omni media hydration).');
   } catch (err) {
     console.error(`Patch failed: ${err.message}. Rolling back...`);
     for (const f of snapshots) {

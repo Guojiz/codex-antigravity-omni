@@ -4,6 +4,15 @@ All notable changes to `codex-antigravity-omni` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.1] - 2026-12-20
+
+### Fixed
+- **Computer Use (`cua_repl`) premature turn termination on bare `::browser-complete{...}` & Responses API `phase` support (gateway patch `v8`)**:
+  - Root cause: Codex Desktop's `cua_repl` instruction asks models to emit `::browser-complete{title="..."}` as a standalone `phase: "commentary"` message before switching to non-CUA tools or the final reply. Because Gemini has a single text stream and `antigravity-gateway` omitted `phase` (`commentary` / `final_answer`), Gemini could emit a bare `::browser-complete{...}` with zero tool calls, causing Codex to terminate the entire multi-step turn prematurely and leak the raw directive as the final reply.
+  - **Protocol compatibility guard (`injectCuaProtocolGuard`)**: automatically appends a concise single-channel rule to `systemInstruction` whenever `cua_repl` tools are declared so Gemini always pairs `::browser-complete{...}` with its next tool call or final reply in the same response.
+  - **Bare-completion continuation rescue (`rescueBareBrowserComplete`)**: if Gemini still emits only bare `::browser-complete{...}` with zero tool calls, the gateway silently runs one continuation turn (`reuseConversation: false`) to recover the planned non-CUA tool call or final answer instead of killing the session mid-flight.
+  - **Responses API `phase` & dual-message splitting (`prepareCuaResponsesBody` + `wrapResponsesDelta`)**: sets `phase: "commentary"` on tool-accompanied messages and `phase: "final_answer"` on terminal replies, and automatically splits `::browser-complete{...}\n\n<reply>` into separate `commentary` + `final_answer` output items (preserving `url_citation` offsets).
+
 ## [1.4.0] - 2026-12-20
 
 ### Added

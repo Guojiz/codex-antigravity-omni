@@ -2,7 +2,7 @@
 
 # Codex Antigravity Omni
 
-[![Version](https://img.shields.io/badge/version-1.4.0-2563eb)](https://github.com/Guojiz/codex-antigravity-omni)
+[![Version](https://img.shields.io/badge/version-1.4.1-2563eb)](https://github.com/Guojiz/codex-antigravity-omni)
 [![License: MIT](https://img.shields.io/badge/license-MIT-16a34a)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D20.0.0-059669)](https://nodejs.org/)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-f59e0b)](./package.json)
@@ -23,7 +23,7 @@
 4. **临时 429 冷却会直接打断长会话**：账号池短时冷却时缺少静默 SSE 保活排队机制，多会话并发时容易反复失败。
 5. **缺少实时额度可见性**：Codex 侧默认看不到本机网关的 5 小时/周周期剩余额度、并发槽位与冷却排队状态。
 
-**Codex Antigravity Omni (v1.4.0)** 通过「可移植网关 `v7` 补丁 + 12 工具 `gemini-omnimodal` MCP Server + 原生 macOS 菜单栏应用」补齐上述链路。深入协议剖析见 [docs/architecture.md](./docs/architecture.md)。
+**Codex Antigravity Omni (v1.4.1)** 通过「可移植网关 `v8` 补丁 + 12 工具 `gemini-omnimodal` MCP Server + 原生 macOS 菜单栏应用」补齐上述链路。深入协议剖析见 [docs/architecture.md](./docs/architecture.md)。
 
 ---
 
@@ -31,10 +31,10 @@
 
 ```text
 Codex Desktop / CLI (0.179+)
- ├── 原生主会话链路（v7 补丁 + 配置升级，支持 --revert 完整回滚）
+ ├── 原生主会话链路（v8 补丁 + 配置升级，支持 --revert 完整回滚）
  │    ├── 统一模型目录 + Effort 档位（自动合并 *-low/medium/high/xhigh）
  │    ├── 原生主会话听音频（input_modalities 开放 audio + 兼容 audio_url）
- │    ├── Computer Use 高清截图 + 滚动瘦身（原图细节开启 + 只保留最近 3 张工具截图 + >3.5 MB 自动 JPEG 限边）
+ │    ├── Computer Use 全套适配（原图保清 + 最近 3 张滚动瘦身 + >3.5 MB 异步压图 + ::browser-complete 双 phase 拆分与防中断续接）
  │    ├── 主会话媒体回填（[[OMNI_MEDIA_REF:...]] -> tool_result.media，模拟 Antigravity）
  │    ├── 抗 408 与静默排队（256MB 上限 / 900s 超时 / 120s keepAlive / 429 最多 4 轮保活等待）
  │    ├── 原生实时联网搜索（web_search = "live"）
@@ -52,7 +52,7 @@ Codex Desktop / CLI (0.179+)
 
 ## 能力矩阵
 
-| 能力 | 原生 Antigravity | 默认接入 Codex | Codex Antigravity Omni v1.4.0 |
+| 能力 | 原生 Antigravity | 默认接入 Codex | Codex Antigravity Omni v1.4.1 |
 | :--- | :---: | :---: | :---: |
 | 统一模型目录与 Effort 档位 | ✅ | 需手动维护 | ✅ 自动合并生成/同步 |
 | Computer Use 与高清视觉（防滚雪球） | ✅ | 易膨胀或被降采样变糊 | ✅ 原图细节 + 最近 3 张工具截图滚动瘦身 + >3.5 MB 自动压 JPEG + 256 MB 上限 |

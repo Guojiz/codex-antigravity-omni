@@ -23,7 +23,7 @@ import { saveOmniMedia, unloadOmniMedia } from './omni-media-cache.mjs';
 
 const SERVER_INFO = {
   name: 'gemini-omnimodal',
-  version: '1.4.0'
+  version: '1.4.1'
 };
 
 const TOOLS = [

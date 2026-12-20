@@ -2,7 +2,7 @@
 
 # Codex Antigravity Omni
 
-[![Version](https://img.shields.io/badge/version-1.4.0-2563eb)](https://github.com/Guojiz/codex-antigravity-omni)
+[![Version](https://img.shields.io/badge/version-1.4.1-2563eb)](https://github.com/Guojiz/codex-antigravity-omni)
 [![License: MIT](https://img.shields.io/badge/license-MIT-16a34a)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D20.0.0-059669)](https://nodejs.org/)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-f59e0b)](./package.json)
@@ -23,7 +23,7 @@ Connecting `antigravity-gateway` to Codex `0.179.0` out of the box hits several 
 4. **Temporary 429 cooldowns abort active turns**: without silent SSE keep-alive waiting during short account-pool cooldowns, concurrent sessions fail prematurely.
 5. **No live quota visibility**: Codex does not show local 5-hour/weekly quota windows, concurrency slots, or cooldown wait queues by default.
 
-**Codex Antigravity Omni (v1.4.0)** closes these gaps with a portable gateway `v7` patch, a 12-tool `gemini-omnimodal` MCP server, and a native SwiftUI macOS Menu Bar app. See [docs/architecture.md](./docs/architecture.md) for the full technical breakdown.
+**Codex Antigravity Omni (v1.4.1)** closes these gaps with a portable gateway `v8` patch, a 12-tool `gemini-omnimodal` MCP server, and a native SwiftUI macOS Menu Bar app. See [docs/architecture.md](./docs/architecture.md) for the full technical breakdown.
 
 ---
 
@@ -31,10 +31,10 @@ Connecting `antigravity-gateway` to Codex `0.179.0` out of the box hits several 
 
 ```text
 Codex Desktop / CLI (0.179+)
- ├── Native main-context path (portable v7 gateway patch + Codex config, clean --revert)
+ ├── Native main-context path (portable v8 gateway patch + Codex config, clean --revert)
  │    ├── Consolidated model catalog + effort sliders (*-low/medium/high/xhigh)
  │    ├── Native audio input (audio modality exposed + audio_url compatibility)
- │    ├── Crisp Computer Use vision (supports_image_detail_original: true + rolling 3-screenshot pruning + >3.5 MB auto-JPEG)
+ │    ├── Full Computer Use parity (original detail + rolling 3-screenshot pruning + >3.5 MB async JPEG + ::browser-complete commentary/final_answer phase split & bare-completion rescue)
  │    ├── Main-context media hydration ([[OMNI_MEDIA_REF:...]] -> tool_result.media)
  │    ├── Anti-408 & cooldown wait queue (256MB cap / 900s timeout / 120s keepAlive / up to 4 silent 429 waits)
  │    ├── Native live web search (web_search = "live")
@@ -52,7 +52,7 @@ Codex Desktop / CLI (0.179+)
 
 ## Capability Matrix
 
-| Capability | Native Antigravity | Default Codex + Gateway | Codex Antigravity Omni v1.4.0 |
+| Capability | Native Antigravity | Default Codex + Gateway | Codex Antigravity Omni v1.4.1 |
 | :--- | :---: | :---: | :---: |
 | Consolidated models & effort levels | ✅ | Manual setup | ✅ Auto-built / synced |
 | Computer Use & crisp vision (no payload snowball) | ✅ | Bloats or gets downscaled | ✅ Original detail + latest 3 tool screenshots rolling prune + >3.5 MB auto-JPEG + 256 MB cap |

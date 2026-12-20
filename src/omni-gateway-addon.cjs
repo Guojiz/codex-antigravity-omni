@@ -19,6 +19,10 @@ const DEFAULT_MAX_TOOL_IMAGES = 3;
 const DEFAULT_MAX_SINGLE_IMAGE_BYTES = Math.round(3.5 * 1024 * 1024);
 const DEFAULT_MAX_IMAGE_DIM = 2048;
 const PRUNED_SCREENSHOT_MARKER = '[Earlier tool screenshot omitted';
+const BROWSER_COMPLETE_PREFIX = '::browser-complete{';
+const BARE_BROWSER_COMPLETE_RE = /^\s*(::browser-complete\{[^}\r\n]+\})\s*$/;
+const LEADING_BROWSER_COMPLETE_RE = /^(\s*)(::browser-complete\{[^}\r\n]+\})([ \t]*\r?\n+)([\s\S]+)$/;
+const CUA_GUARD_MARKER = '[Browser Completion Protocol Compatibility]';
 const MAX_COMPRESSED_IMAGE_CACHE = 32;
 const compressedImageCache = new Map();
 
@@ -693,10 +697,200 @@ function buildCodexUsagePayload({
   };
 }
 
+function hasCuaTool(normalized) {
+  const tools = normalized?.tools;
+  if (!Array.isArray(tools) || tools.length === 0) return false;
+  return tools.some((tool) => {
+    if (!tool || typeof tool !== 'object') return false;
+    if (tool.namespace === 'mcp__cua_repl') return true;
+    const name = String(tool.name || '');
+    if (name.includes('cua_repl')) return true;
+    const desc = String(tool.description || '');
+    return desc.includes(BROWSER_COMPLETE_PREFIX);
+  });
+}
+
+function isBareBrowserComplete(text) {
+  return typeof text === 'string' && BARE_BROWSER_COMPLETE_RE.test(text);
+}
+
+function parseLeadingBrowserComplete(text) {
+  if (typeof text !== 'string' || !text.includes(BROWSER_COMPLETE_PREFIX)) return null;
+  const match = text.match(LEADING_BROWSER_COMPLETE_RE);
+  if (!match) return null;
+  const [, leadingWs, directive, sep, rest] = match;
+  const trimmedRest = rest.trimStart();
+  if (!trimmedRest) return null;
+  const restOffset = leadingWs.length + directive.length + sep.length + (rest.length - trimmedRest.length);
+  return { directive: directive.trim(), rest: trimmedRest, restOffset };
+}
+
+function injectCuaProtocolGuard(normalized) {
+  try {
+    if (!normalized || normalized.protocol !== 'responses' || !hasCuaTool(normalized)) return normalized;
+    const current = String(normalized.system || '');
+    if (current.includes(CUA_GUARD_MARKER)) return normalized;
+    const guard = [
+      CUA_GUARD_MARKER,
+      'Never end a response with ONLY `::browser-complete{title="..."}` and zero tool calls.',
+      '- When switching from `cua_repl` to a non-CUA tool, emit `::browser-complete{title="..."}` AND call that next tool in the SAME response.',
+      '- When finishing the turn after `cua_repl`, output `::browser-complete{title="..."}` on line 1 followed by a blank line and your full user-facing reply in the SAME response.'
+    ].join('\n');
+    normalized.system = current ? `${current}\n\n${guard}` : guard;
+  } catch {
+    // Fail safely
+  }
+  return normalized;
+}
+
+async function rescueBareBrowserComplete({
+  pool,
+  normalized,
+  prepared,
+  upstreamModel,
+  raw,
+  sendOptions = {},
+  gatewayLog,
+  combinedUsage
+} = {}) {
+  try {
+    if (!raw || normalized?.protocol !== 'responses') return raw;
+    if (!hasCuaTool(prepared?.normalized || normalized)) return raw;
+    if (Array.isArray(raw.toolCalls) && raw.toolCalls.length > 0) return raw;
+    if (!isBareBrowserComplete(raw.text)) return raw;
+
+    const bareDirective = raw.text.trim();
+    gatewayLog?.(`[Antigravity Omni CUA] Rescuing bare ${bareDirective} without follow-up action; requesting continuation...`);
+    const baseNormalized = prepared?.normalized || normalized;
+    const continuation = {
+      ...baseNormalized,
+      stream: false,
+      messages: [
+        ...(Array.isArray(baseNormalized.messages) ? baseNormalized.messages : []),
+        { role: 'assistant', text: bareDirective, parts: [{ type: 'text', text: bareDirective }] },
+        {
+          role: 'user',
+          text: 'Browser activity completion recorded. Immediately execute your next planned non-browser tool call or provide your complete final reply now. Do not repeat ::browser-complete.',
+          parts: [{ type: 'text', text: 'Browser activity completion recorded. Immediately execute your next planned non-browser tool call or provide your complete final reply now. Do not repeat ::browser-complete.' }]
+        }
+      ]
+    };
+    const cont = await sendWithCooldownWait(pool, continuation, upstreamModel, {
+      ...sendOptions,
+      onDelta: undefined,
+      onThinkingDelta: undefined,
+      reuseConversation: false
+    }, { gatewayLog });
+    if (!cont) return raw;
+
+    let contText = String(cont.text || '').trim();
+    const dupLead = parseLeadingBrowserComplete(contText);
+    if (dupLead) contText = dupLead.rest;
+    else if (isBareBrowserComplete(contText)) contText = '';
+
+    const mergedText = contText ? `${bareDirective}\n\n${contText}` : bareDirective;
+    const mergedThinking = [raw.thinking, cont.thinking].filter(Boolean).join('\n\n');
+    const mergedUsage = typeof combinedUsage === 'function' ? combinedUsage(raw.usage, cont.usage) : (cont.usage || raw.usage);
+    return {
+      ...cont,
+      text: mergedText,
+      ...(mergedThinking ? { thinking: mergedThinking } : {}),
+      usage: mergedUsage
+    };
+  } catch (err) {
+    gatewayLog?.(`[Antigravity Omni CUA] Continuation rescue skipped: ${err?.message || err}`);
+    return raw;
+  }
+}
+
+function prepareCuaResponsesBody(body) {
+  try {
+    if (!body || !Array.isArray(body.output) || body.output.length === 0) return body;
+    const hasToolCalls = body.output.some((item) => item && (item.type === 'function_call' || item.type === 'custom_tool_call'));
+    const nextOutput = [];
+
+    for (const item of body.output) {
+      if (!item || item.type !== 'message') {
+        nextOutput.push(item);
+        continue;
+      }
+      const part = item.content?.[0];
+      const text = typeof part?.text === 'string' ? part.text : '';
+      const split = parseLeadingBrowserComplete(text);
+      if (split) {
+        const shiftedAnnotations = (part.annotations || []).flatMap((ann) => {
+          if (typeof ann?.start_index !== 'number' || typeof ann?.end_index !== 'number') return [ann];
+          const start = ann.start_index - split.restOffset;
+          const end = ann.end_index - split.restOffset;
+          if (start < 0 || end <= start || end > split.rest.length) return [];
+          return [{ ...ann, start_index: start, end_index: end }];
+        });
+        nextOutput.push({
+          id: `msg_${crypto.randomUUID().replaceAll('-', '')}`,
+          type: 'message',
+          status: item.status || 'completed',
+          role: 'assistant',
+          phase: 'commentary',
+          content: [{ type: 'output_text', text: split.directive, annotations: [] }]
+        });
+        nextOutput.push({
+          ...item,
+          phase: hasToolCalls ? 'commentary' : 'final_answer',
+          content: [{ ...part, text: split.rest, annotations: shiftedAnnotations }]
+        });
+        continue;
+      }
+      nextOutput.push({
+        ...item,
+        phase: item.phase || ((hasToolCalls || isBareBrowserComplete(text)) ? 'commentary' : 'final_answer')
+      });
+    }
+
+    body.output = nextOutput;
+  } catch {
+    // Fail safely
+  }
+  return body;
+}
+
+function wrapResponsesDelta(onDelta) {
+  if (typeof onDelta !== 'function') return undefined;
+  let decided = false;
+  let suppress = false;
+  let buffer = '';
+  return (chunk) => {
+    const text = String(chunk || '');
+    if (!text) return;
+    if (decided) {
+      if (!suppress) onDelta(text);
+      return;
+    }
+    buffer += text;
+    const trimmed = buffer.trimStart();
+    if (!trimmed) return;
+    if (trimmed.startsWith(BROWSER_COMPLETE_PREFIX)) {
+      decided = true;
+      suppress = true;
+      return;
+    }
+    if (!BROWSER_COMPLETE_PREFIX.startsWith(trimmed)) {
+      decided = true;
+      suppress = false;
+      const flushed = buffer;
+      buffer = '';
+      onDelta(flushed);
+    }
+  };
+}
+
 module.exports = {
   sendWithCooldownWait,
   buildCodexUsagePayload,
   hydrateOmniMediaRefs,
   pruneToolImages,
-  optimizeToolImages
+  optimizeToolImages,
+  injectCuaProtocolGuard,
+  rescueBareBrowserComplete,
+  prepareCuaResponsesBody,
+  wrapResponsesDelta
 };

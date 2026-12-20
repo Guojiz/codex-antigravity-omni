@@ -47,7 +47,23 @@ async function runTurn(ctx) {
   raw = await pool.send(pending, upstreamModel, { signal, sessionId, routingKey, requestId, clientId, clientLabel,
           mediaScope, onAccountSelected, reuseConversation, ...taskScope, ...(nativeClientProfile ? { nativeClientProfile } : {})
         });
-  return { resolved, raw };
+    const initialUsage = raw.usage;
+  return { resolved, raw, initialUsage };
+}
+
+function emitStreamFinish(kind, state, reasoning, message, body, part) {
+  const item = kind === 'reasoning'
+    ? { id: state.id, type: 'reasoning', status: reasoning?.status || body.status, summary: [part] }
+    : { id: state.id, type: 'message', role: 'assistant', status: message?.status || body.status, content: [part] };
+  return item;
+}
+
+async function handleResponses(ctx) {
+  const { runTurnWithModelDiagnostic, normalized, model, signal, identity, clientScope, req, requestBaseUrl, liveEmitter, stopHeartbeat, responsesResponse, responseId } = ctx;
+  let result;
+  try { result = await runTurnWithModelDiagnostic(normalized, model, signal, { ...identity, mediaScope: clientScope(req), publicBaseUrl: requestBaseUrl(req), onDelta: liveEmitter?.onDelta, onThinkingDelta: normalized.includeThinking ? liveEmitter?.onThinkingDelta : undefined }); } finally { stopHeartbeat?.(); }
+  const body = responsesResponse(normalized.model || model, result, responseId);
+  return body;
 }
 
 function handleRoute(req, res, route, deps) {
@@ -80,7 +96,7 @@ function checkJsSyntax(code, ext = '.cjs') {
 }
 
 describe('patch-gateway', () => {
-  it('patchMultimedia applies v7 audio_url patch, stays valid JS, and is idempotent', () => {
+  it('patchMultimedia applies v8 audio_url patch, stays valid JS, and is idempotent', () => {
     const first = patchMultimedia(MULTIMEDIA_FIXTURE);
     assert.equal(first.changed, true);
     assert.equal(first.alreadyPatched, false);
@@ -102,7 +118,7 @@ describe('patch-gateway', () => {
     );
   });
 
-  it('patchGatewayEntry applies all v7 anchors, passes syntax check, and is idempotent', () => {
+  it('patchGatewayEntry applies all v8 anchors, passes syntax check, and is idempotent', () => {
     const first = patchGatewayEntry(GATEWAY_ENTRY_FIXTURE);
     assert.equal(first.changed, true);
     assert.equal(first.alreadyPatched, false);
@@ -114,9 +130,14 @@ describe('patch-gateway', () => {
     assert.ok(out.includes('900000'));
     assert.ok(out.includes('supports_image_detail_original: supportsImages,'));
     assert.ok(out.includes("...(supportsAudio ? ['audio'] : [])"));
+    assert.ok(out.includes('OMNI_ADDON.injectCuaProtocolGuard(normalized);'));
     assert.ok(out.includes('OMNI_ADDON.pruneToolImages(normalized, { gatewayLog });'));
     assert.ok(out.includes('await OMNI_ADDON.optimizeToolImages(resolved, { gatewayLog });'));
     assert.ok(out.includes('OMNI_ADDON.hydrateOmniMediaRefs(resolved, { gatewayLog });'));
+    assert.ok(out.includes('OMNI_ADDON.rescueBareBrowserComplete('));
+    assert.ok(out.includes('OMNI_ADDON.wrapResponsesDelta(liveEmitter?.onDelta)'));
+    assert.ok(out.includes('OMNI_ADDON.prepareCuaResponsesBody(responsesResponse('));
+    assert.ok(out.includes('...(message?.phase ? { phase: message.phase } : {})'));
     assert.equal((out.match(/OMNI_ADDON\.sendWithCooldownWait\(/g) || []).length, 2);
     assert.equal((out.match(/, \{ gatewayLog \}\);/g) || []).length, 5);
     assert.ok(out.includes("route === '/v1/codex-usage'"));
