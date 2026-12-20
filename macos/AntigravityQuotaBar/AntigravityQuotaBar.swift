@@ -17,6 +17,7 @@ struct OmniPayload: Decodable {
     let generatedAt: String?
     let concurrency: ConcurrencyInfo?
     let cooldownWaiters: [CooldownWaiter]?
+    let quotaRecovery: QuotaRecoveryStatus?
     let groups: [QuotaGroup]?
     let accounts: [AccountStatus]?
     let usage: UsageTotals?
@@ -26,9 +27,41 @@ struct OmniPayload: Decodable {
         case generatedAt = "generated_at"
         case concurrency
         case cooldownWaiters = "cooldown_waiters"
+        case quotaRecovery = "quota_recovery"
         case groups
         case accounts
         case usage
+    }
+}
+
+struct QuotaRecoveryStatus: Decodable {
+    let enabled: Bool
+    let maxInflightWaitSeconds: Int?
+    let watcherActive: Bool?
+    let waitingCount: Int?
+    let pendingSessions: [RecoverySessionItem]?
+
+    enum CodingKeys: String, CodingKey {
+        case enabled
+        case maxInflightWaitSeconds = "max_inflight_wait_seconds"
+        case watcherActive = "watcher_active"
+        case waitingCount = "waiting_count"
+        case pendingSessions = "pending_sessions"
+    }
+}
+
+struct RecoverySessionItem: Decodable, Identifiable {
+    var id: String { threadId }
+    let threadId: String
+    let model: String
+    let quotaGroup: String
+    let status: String
+
+    enum CodingKeys: String, CodingKey {
+        case threadId = "thread_id"
+        case model
+        case quotaGroup = "quota_group"
+        case status
     }
 }
 
@@ -119,6 +152,7 @@ final class QuotaStore: ObservableObject {
     @Published var lastUpdated: Date?
     @Published var errorMessage: String?
 
+    private let baseURLString: String
     private let endpointURL: URL
     let gatewayDisplayHost: String
     private var pollTask: Task<Void, Never>?
@@ -126,18 +160,41 @@ final class QuotaStore: ObservableObject {
     init() {
         let base = ProcessInfo.processInfo.environment["ANTIGRAVITY_GATEWAY_URL"] ?? "http://127.0.0.1:9897"
         let trimmed = base.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
-        let fallbackURL = URL(string: "http://127.0.0.1:9897/v1/codex-usage")!
+        let fallbackBase = "http://127.0.0.1:9897"
+        let fallbackURL = URL(string: "\(fallbackBase)/v1/codex-usage")!
         if let parsed = URL(string: "\(trimmed)/v1/codex-usage"),
            let scheme = parsed.scheme?.lowercased(),
            (scheme == "http" || scheme == "https"),
            parsed.host != nil {
+            self.baseURLString = trimmed
             self.endpointURL = parsed
             self.gatewayDisplayHost = trimmed.replacingOccurrences(of: "http://", with: "").replacingOccurrences(of: "https://", with: "")
         } else {
+            self.baseURLString = fallbackBase
             self.endpointURL = fallbackURL
             self.gatewayDisplayHost = "127.0.0.1:9897"
         }
         startPolling()
+    }
+
+    func setAutoResume(enabled: Bool) async {
+        guard let url = URL(string: "\(baseURLString)/v1/codex-recovery/config") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["enabled": enabled])
+        req.timeoutInterval = 4
+        _ = try? await URLSession.shared.data(for: req)
+        await refresh()
+    }
+
+    func checkRecoveryNow() async {
+        guard let url = URL(string: "\(baseURLString)/v1/codex-recovery/check") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 10
+        _ = try? await URLSession.shared.data(for: req)
+        await refresh()
     }
 
     deinit {
@@ -268,6 +325,10 @@ struct QuotaPopoverView: View {
                     }
                 }
 
+                if let recovery = omni.quotaRecovery {
+                    recoveryCard(recovery)
+                }
+
                 if let accounts = omni.accounts, !accounts.isEmpty {
                     accountsCard(accounts)
                 }
@@ -385,6 +446,45 @@ struct QuotaPopoverView: View {
                         }
                     }
                     .frame(height: 6)
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private func recoveryCard(_ recovery: QuotaRecoveryStatus) -> some View {
+        let waiting = (recovery.pendingSessions ?? []).filter { $0.status == "waiting_quota" }
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("额度恢复自动续跑")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button(recovery.enabled ? "已开启" : "已关闭") {
+                    Task { await store.setAutoResume(enabled: !recovery.enabled) }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                Button("检查") {
+                    Task { await store.checkRecoveryNow() }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+            if waiting.isEmpty {
+                Text("无等待恢复的中断会话 · 短冷却在线保活")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("\(waiting.count) 个中断会话等待额度重置自动重启")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.orange)
+                ForEach(waiting.prefix(3)) { s in
+                    Text("• \(String(s.threadId.prefix(8))) · \(s.model) (\(s.quotaGroup))")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary)
                 }
             }
         }

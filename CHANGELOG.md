@@ -4,6 +4,22 @@ All notable changes to `codex-antigravity-omni` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2026-12-20
+
+### Fixed
+- **Cross-model conversation switch signature crashes (`src/direct-provider.js` + `sanitizeDirectRequestContents`, gateway patch `v9`)**:
+  - **Claude -> Gemini / Gemini effort-switch crash (`Function call is missing a thought_signature in functionCall parts`)**: attaches Google's official `skip_thought_signature_validator` sentinel to historical `model` `functionCall` parts that lack a Gemini `thoughtSignature` (such as calls produced earlier by Claude or an incompatible effort tier), while preserving all valid Gemini signatures untouched.
+  - **Gemini -> Claude / Claude thinking crash (`messages.N.content.0.thinking.signature: Field required`)**: captures `part.thoughtSignature` on upstream `thought: true` blocks in `consumeUpstreamValue`, persists it only when signed on Claude models, and strips any pre-existing unsigned `thought: true` blocks (and any Gemini bypass sentinel) before sending to Claude.
+- **DNS-rebinding & cross-site guard (`isSafeLocalRequest`) + FFmpeg `-protocol_whitelist file`**:
+  - Hardened `/v1/codex-usage` and `/v1/codex-recovery/*` to validate loopback `Host` headers and reject cross-site `Origin` / `Sec-Fetch-Site` requests.
+  - Added `-protocol_whitelist file` to the `ffmpeg` fallback inside oversized image compression.
+
+### Added
+- **Quota-Reset In-Flight Hold & Persistent Session Auto-Resume Engine (`QuotaRecoveryEngine`, gateway patch `v9`)**:
+  - **Online hold & instant wakeup (no premature drops)**: `sendWithCooldownWait` now handles `account_quota_protected` (Gemini 5h < 10% / weekly < 5%), upstream 429 `Resource has been exhausted`, and temporary `account_pool_unavailable` cooldowns. Holds SSE streams alive up to `ANTIGRAVITY_OMNI_MAX_QUOTA_WAIT_SECONDS` (default `600s`), wakes immediately via event notification the moment quota resets, and clears stale `modelCooldowns` / `cooldownUntil` locks.
+  - **Persistent interrupted-session queue & auto-resume on quota reset (strictly preserves original model — zero model degradation)**: when a quota reset exceeds in-flight hold duration or the client disconnects while waiting, persists the Codex thread UUID, original model, reasoning effort, and quota group to `~/.antigravity-gateway/state/omni-quota-recovery.json` (`0600`). A background watcher schedules precise wakeups at `resetTime + 3s`, confirms real quota recovery via `QuotaManager`, and automatically resumes queued threads in their original `cwd` via `codex exec resume` (skipping already-active, archived, or subagent/guardian threads).
+  - **Control API, MCP & macOS Menu Bar integration**: exposes `omni.quota_recovery` in `/v1/codex-usage`, loopback control endpoints (`/v1/codex-recovery`, `/check`, `/config`, `/resume`, `/clear`), MCP `antigravity_quota` recovery summary, and native toggle/check controls in `AntigravityQuotaBar.app`.
+
 ## [1.4.1] - 2026-12-20
 
 ### Fixed

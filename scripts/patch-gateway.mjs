@@ -10,7 +10,7 @@ const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..');
 const ADDON_PATH = path.join(REPO_ROOT, 'src', 'omni-gateway-addon.cjs');
 
-export const MARKER = '/* codex-antigravity-omni-patch-v8 */';
+export const MARKER = '/* codex-antigravity-omni-patch-v9 */';
 export const LEGACY_MARKERS = [
   '/* codex-antigravity-omni-patch-v1 */',
   '/* codex-antigravity-omni-patch-v2 */',
@@ -18,7 +18,8 @@ export const LEGACY_MARKERS = [
   '/* codex-antigravity-omni-patch-v4 */',
   '/* codex-antigravity-omni-patch-v5 */',
   '/* codex-antigravity-omni-patch-v6 */',
-  '/* codex-antigravity-omni-patch-v7 */'
+  '/* codex-antigravity-omni-patch-v7 */',
+  '/* codex-antigravity-omni-patch-v8 */'
 ];
 
 function parseArgs(argv) {
@@ -63,7 +64,12 @@ export function discoverGatewayDir(explicitDir = '') {
   }
 
   for (const dir of candidates) {
-    if (dir && fs.existsSync(path.join(dir, 'antigravity-gateway.js')) && fs.existsSync(path.join(dir, 'src', 'multimedia.js'))) {
+    if (
+      dir
+      && fs.existsSync(path.join(dir, 'antigravity-gateway.js'))
+      && fs.existsSync(path.join(dir, 'src', 'multimedia.js'))
+      && fs.existsSync(path.join(dir, 'src', 'direct-provider.js'))
+    ) {
       return dir;
     }
   }
@@ -99,6 +105,42 @@ export function patchMultimedia(content) {
   return { changed: true, content: content.replace(target, replacement), alreadyPatched: false };
 }
 
+export function patchDirectProvider(content, { addonRequirePath = './omni-gateway-addon.cjs' } = {}) {
+  if (content.includes(MARKER)) return { changed: false, content, alreadyPatched: true };
+
+  const replacements = [
+    {
+      name: 'load_omni_addon',
+      from: `'use strict';\n`,
+      to: `'use strict';\n${MARKER}\nconst OMNI_ADDON = require(${JSON.stringify(addonRequirePath)});\n`
+    },
+    {
+      name: 'sanitize_cross_model_contents',
+      from: `  request.contents = native.context.contents;\n  return agentEnvelope({`,
+      to: `  native.context.contents = OMNI_ADDON.sanitizeDirectRequestContents(native.context.contents, model);\n  request.contents = native.context.contents;\n  return agentEnvelope({`
+    },
+    {
+      name: 'capture_thought_signature',
+      from: `      if (part.thought) {\n        state.thinking = (state.thinking || '') + part.text;\n        if (part.text) onThinkingDelta?.(part.text, part);`,
+      to: `      if (part.thought) {\n        state.thinking = (state.thinking || '') + part.text;\n        if (part.thoughtSignature || part.thought_signature) state.thoughtSignature = part.thoughtSignature || part.thought_signature;\n        if (part.text) onThinkingDelta?.(part.text, part);`
+    },
+    {
+      name: 'persist_signed_thought_history',
+      from: `    if (!state.calls.length && state.thinking) historyParts.push({ text: state.thinking, thought: true });`,
+      to: `    if (!state.calls.length && state.thinking && (!/claude/i.test(model) || state.thoughtSignature)) historyParts.push({ text: state.thinking, thought: true, ...(state.thoughtSignature ? { thoughtSignature: state.thoughtSignature } : {}) });`
+    }
+  ];
+
+  let next = content;
+  for (const r of replacements) {
+    if (!next.includes(r.from)) {
+      throw new Error(`Could not find anchor "${r.name}" in src/direct-provider.js.`);
+    }
+    next = next.replace(r.from, r.to);
+  }
+  return { changed: true, content: next, alreadyPatched: false };
+}
+
 export function patchGatewayEntry(content, { addonRequirePath = './src/omni-gateway-addon.cjs' } = {}) {
   if (content.includes(MARKER)) return { changed: false, content, alreadyPatched: true };
 
@@ -130,13 +172,19 @@ export function patchGatewayEntry(content, { addonRequirePath = './src/omni-gate
       from: `supports_image_detail_original: supportsImages && upstream?.supportsImageDetailOriginal === true,`,
       to: `supports_image_detail_original: supportsImages,`
     },
+    // 2.4. Thread omniSession metadata through runTurn for quota-recovery auto-resume tracking
+    {
+      name: 'run_turn_omni_session',
+      from: `reuseConversation = false, mediaScope = '', publicBaseUrl = '' } = {}) {`,
+      to: `reuseConversation = false, mediaScope = '', publicBaseUrl = '', omniSession = null } = {}) {`
+    },
     // 2.5. Optimize CUA tool screenshots (rolling window + 3.5MB auto-compress) & hydrate main-context media refs
     {
       name: 'omni_media_hydrate',
       from: `    const resolved = await MEDIA_STORE.resolveNormalized(normalized, { scope: mediaScope, signal });`,
       to: `    OMNI_ADDON.injectCuaProtocolGuard(normalized);\n    OMNI_ADDON.pruneToolImages(normalized, { gatewayLog });\n    const resolved = await MEDIA_STORE.resolveNormalized(normalized, { scope: mediaScope, signal });\n    await OMNI_ADDON.optimizeToolImages(resolved, { gatewayLog });\n    OMNI_ADDON.hydrateOmniMediaRefs(resolved, { gatewayLog });`
     },
-    // 3. Seamless cooldown wait queue in runTurn (holds SSE keep-alive instead of failing with 429)
+    // 3. Seamless cooldown & quota-reset wait queue in runTurn (holds SSE keep-alive & registers long-wait auto-resume)
     {
       name: 'cooldown_wait_primary',
       from: `let raw = await pool.send(prepared.normalized, upstreamModel, {`,
@@ -161,15 +209,15 @@ export function patchGatewayEntry(content, { addonRequirePath = './src/omni-gate
     {
       name: 'responses_cua_phase_split',
       from: `  try { result = await runTurnWithModelDiagnostic(normalized, model, signal, { ...identity, mediaScope: clientScope(req), publicBaseUrl: requestBaseUrl(req), onDelta: liveEmitter?.onDelta, onThinkingDelta: normalized.includeThinking ? liveEmitter?.onThinkingDelta : undefined }); } finally { stopHeartbeat?.(); }\n  const body = responsesResponse(normalized.model || model, result, responseId);`,
-      to: `  try { result = await runTurnWithModelDiagnostic(normalized, model, signal, { ...identity, mediaScope: clientScope(req), publicBaseUrl: requestBaseUrl(req), onDelta: OMNI_ADDON.wrapResponsesDelta(liveEmitter?.onDelta), onThinkingDelta: normalized.includeThinking ? liveEmitter?.onThinkingDelta : undefined }); } finally { stopHeartbeat?.(); }\n  const body = OMNI_ADDON.prepareCuaResponsesBody(responsesResponse(normalized.model || model, result, responseId));`
+      to: `  const omniSession = OMNI_ADDON.extractCodexSessionMeta(req, payload, normalized, identity);\n  try { result = await runTurnWithModelDiagnostic(normalized, model, signal, { ...identity, omniSession, mediaScope: clientScope(req), publicBaseUrl: requestBaseUrl(req), onDelta: OMNI_ADDON.wrapResponsesDelta(liveEmitter?.onDelta), onThinkingDelta: normalized.includeThinking ? liveEmitter?.onThinkingDelta : undefined }); } finally { stopHeartbeat?.(); }\n  const body = OMNI_ADDON.prepareCuaResponsesBody(responsesResponse(normalized.model || model, result, responseId));`
     },
-    // 4. Add loopback-only /v1/codex-usage route right before /dashboard check
+    // 4. Add loopback-only /v1/codex-usage & /v1/codex-recovery routes right before /dashboard check
     {
       name: 'codex_usage_route',
       from: `  if (route === '/dashboard' || route === '/dashboard/data' || route.startsWith('/dashboard/assets/') || route.startsWith('/dashboard/accounts/')) {`,
       to: `  if (req.method === 'GET' && route === '/v1/codex-usage') {
-    if (!DASHBOARD_ACCESS.allows(req.socket?.remoteAddress)) {
-      sendJson(res, 403, { error: { type: 'dashboard_local_only', message: 'Quota API 仅允许本机回环访问。' } });
+    if (!OMNI_ADDON.isSafeLocalRequest(req, DASHBOARD_ACCESS)) {
+      sendJson(res, 403, { error: { type: 'dashboard_local_only', message: 'Quota API 仅允许本机回环同源访问。' } });
       return;
     }
     sendJson(res, 200, OMNI_ADDON.buildCodexUsagePayload({
@@ -184,7 +232,23 @@ export function patchGatewayEntry(content, { addonRequirePath = './src/omni-gate
     }), { 'Cache-Control': 'no-store' });
     return;
   }
+  if (route === '/v1/codex-recovery' || route.startsWith('/v1/codex-recovery/')) {
+    if (await OMNI_ADDON.handleCodexRecoveryRoute(req, res, route, { dashboardAccess: DASHBOARD_ACCESS, sendJson, gatewayLog })) {
+      return;
+    }
+  }
   if (route === '/dashboard' || route === '/dashboard/data' || route.startsWith('/dashboard/assets/') || route.startsWith('/dashboard/accounts/')) {`
+    },
+    // 4.5. Start and stop the background quota-recovery watcher alongside QUOTA_MANAGER
+    {
+      name: 'quota_recovery_stop',
+      from: `      QUOTA_MANAGER.stop();\n      GEMINI_QUOTA_MANAGER.stop();`,
+      to: `      OMNI_ADDON.stopQuotaRecovery();\n      QUOTA_MANAGER.stop();\n      GEMINI_QUOTA_MANAGER.stop();`
+    },
+    {
+      name: 'quota_recovery_start',
+      from: `  QUOTA_MANAGER.start();\n  GEMINI_QUOTA_MANAGER.start();`,
+      to: `  QUOTA_MANAGER.start();\n  GEMINI_QUOTA_MANAGER.start();\n  OMNI_ADDON.startQuotaRecovery({ accountPool: ACCOUNT_POOL, quotaManager: QUOTA_MANAGER, upstreamPools: [{ accountPool: GEMINI_ACCOUNT_POOL, quotaManager: GEMINI_QUOTA_MANAGER }], configDir: CONFIG_DIR, gatewayLog });`
     },
     // 5. Raise Node HTTP server timeouts to prevent 408 Request Timeout on 15-24MB multimodal payloads
     {
@@ -201,14 +265,14 @@ export function patchGatewayEntry(content, { addonRequirePath = './src/omni-gate
     }
     next = next.replace(r.from, r.to);
   }
-  // Pass gatewayLog into sendWithCooldownWait calls
+  // Pass gatewayLog, quotaManager, and omniSession into sendWithCooldownWait calls
   next = next.replace(
     `onThinkingDelta: normalized.includeThinking ? onThinkingDelta : undefined\n    });`,
-    `onThinkingDelta: normalized.includeThinking ? onThinkingDelta : undefined\n    }, { gatewayLog });`
+    `onThinkingDelta: normalized.includeThinking ? onThinkingDelta : undefined\n    }, { gatewayLog, quotaManager: pool === GEMINI_ACCOUNT_POOL ? GEMINI_QUOTA_MANAGER : QUOTA_MANAGER, omniSession });`
   );
   next = next.replace(
     `mediaScope, onAccountSelected, reuseConversation, ...taskScope, ...(nativeClientProfile ? { nativeClientProfile } : {})\n        });`,
-    `mediaScope, onAccountSelected, reuseConversation, ...taskScope, ...(nativeClientProfile ? { nativeClientProfile } : {})\n        }, { gatewayLog });`
+    `mediaScope, onAccountSelected, reuseConversation, ...taskScope, ...(nativeClientProfile ? { nativeClientProfile } : {})\n        }, { gatewayLog, quotaManager: pool === GEMINI_ACCOUNT_POOL ? GEMINI_QUOTA_MANAGER : QUOTA_MANAGER, omniSession });`
   );
 
   return { changed: true, content: next, alreadyPatched: false };
@@ -227,10 +291,12 @@ function run() {
   }
 
   const multimediaPath = path.join(gatewayDir, 'src', 'multimedia.js');
+  const directProviderPath = path.join(gatewayDir, 'src', 'direct-provider.js');
   const entryPath = path.join(gatewayDir, 'antigravity-gateway.js');
   const installedAddonPath = path.join(gatewayDir, 'src', 'omni-gateway-addon.cjs');
   const files = [
     { name: 'src/multimedia.js', filePath: multimediaPath, backupPath: `${multimediaPath}.omni-orig`, patcher: patchMultimedia },
+    { name: 'src/direct-provider.js', filePath: directProviderPath, backupPath: `${directProviderPath}.omni-orig`, patcher: patchDirectProvider },
     { name: 'antigravity-gateway.js', filePath: entryPath, backupPath: `${entryPath}.omni-orig`, patcher: patchGatewayEntry }
   ];
 
@@ -240,7 +306,7 @@ function run() {
       const content = fs.readFileSync(f.filePath, 'utf8');
       const patched = content.includes(MARKER);
       if (!patched) allPatched = false;
-      console.log(`${patched ? '[PATCHED v8]' : LEGACY_MARKERS.some((m) => content.includes(m)) ? '[OUTDATED]' : '[UNPATCHED]'} ${f.name} (${f.filePath})`);
+      console.log(`${patched ? '[PATCHED v9]' : LEGACY_MARKERS.some((m) => content.includes(m)) ? '[OUTDATED]' : '[UNPATCHED]'} ${f.name} (${f.filePath})`);
     }
     if (!fs.existsSync(installedAddonPath)) {
       allPatched = false;
@@ -268,7 +334,7 @@ function run() {
     return;
   }
 
-  // Apply mode: if upgrading from v1–v7, start cleanly from .omni-orig backup
+  // Apply mode: if upgrading from v1–v8, start cleanly from .omni-orig backup
   const snapshots = files.map((f) => {
     const current = fs.readFileSync(f.filePath, 'utf8');
     const base = LEGACY_MARKERS.some((m) => current.includes(m)) && fs.existsSync(f.backupPath)
@@ -285,7 +351,7 @@ function run() {
 
     for (const f of snapshots) {
       if (f.current.includes(MARKER)) {
-        console.log(`[ALREADY PATCHED v8] ${f.name}`);
+        console.log(`[ALREADY PATCHED v9] ${f.name}`);
         continue;
       }
       const result = f.patcher(f.base);
@@ -294,9 +360,9 @@ function run() {
       }
       fs.writeFileSync(f.filePath, result.content, 'utf8');
       verifyJsSyntax(f.filePath);
-      console.log(`[PATCHED v8 + VERIFIED] ${f.name}`);
+      console.log(`[PATCHED v9 + VERIFIED] ${f.name}`);
     }
-    console.log('\nGateway v8 patch applied successfully (audio_url + CUA original-detail & rolling pruning + ::browser-complete phase split & bare-completion rescue + 256MB cap + cooldown wait queue + 900s anti-408 timeouts + /v1/codex-usage + main-context omni media hydration).');
+    console.log('\nGateway v9 patch applied successfully (cross-model thought_signature & Claude thinking.signature fixes + quota-reset hold/auto-resume engine + /v1/codex-recovery + DNS-rebinding guard + all v8 omni-modal & CUA features).');
   } catch (err) {
     console.error(`Patch failed: ${err.message}. Rolling back...`);
     for (const f of snapshots) {

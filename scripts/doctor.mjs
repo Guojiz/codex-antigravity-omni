@@ -262,7 +262,7 @@ async function main() {
   // 1. Gateway patch check
   try {
     execFileSync(process.execPath, [PATCH_SCRIPT, '--check'], { stdio: 'pipe' });
-    record('Gateway patch', true, 'v8 patch verified (audio_url + CUA original-detail, rolling pruning & ::browser-complete rescue/phase + 256MB cap + cooldown queue + hydration + /v1/codex-usage)');
+    record('Gateway patch', true, 'v9 patch verified (cross-model signature fixes + quota-reset hold/auto-resume + /v1/codex-recovery + DNS-rebinding guard + v8 omni-modal & CUA)');
   } catch {
     record('Gateway patch', false, 'Gateway is not patched yet');
   }
@@ -282,8 +282,9 @@ async function main() {
   // 2.5. Gateway /v1/codex-usage check
   try {
     const { data: usage } = await getQuotaUsage();
-    const ok = Boolean(usage && usage.omni && Array.isArray(usage.omni.groups));
-    record('Gateway /v1/codex-usage', ok, `plan=${usage?.plan_type || 'unknown'} groups=${usage?.omni?.groups?.length ?? 0}`);
+    const rec = usage?.omni?.quota_recovery;
+    const ok = Boolean(usage && usage.omni && Array.isArray(usage.omni.groups) && rec && typeof rec.enabled === 'boolean');
+    record('Gateway /v1/codex-usage', ok, `plan=${usage?.plan_type || 'unknown'} groups=${usage?.omni?.groups?.length ?? 0} auto_resume=${rec?.enabled ? 'on' : 'off'} waiting=${rec?.waiting_count ?? 0}`);
   } catch (err) {
     record('Gateway /v1/codex-usage', false, err.message);
   }

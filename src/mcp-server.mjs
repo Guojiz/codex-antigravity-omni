@@ -592,6 +592,17 @@ async function handleToolCall(name, args = {}) {
         }
         lines.push('');
       }
+      const recovery = omni.quota_recovery;
+      if (recovery) {
+        const waiting = (recovery.pending_sessions || []).filter((s) => s.status === 'waiting_quota');
+        const resumed = (recovery.pending_sessions || []).filter((s) => s.status === 'resumed');
+        lines.push('**额度恢复自动续跑**');
+        lines.push(`- 自动续跑: **${recovery.enabled ? '已开启' : '已关闭'}** · 在线保活上限 \`${recovery.max_inflight_wait_seconds ?? 600}s\` · 等待恢复会话 \`${waiting.length}\` · 已自动恢复 \`${resumed.length}\``);
+        for (const s of waiting.slice(0, 5)) {
+          lines.push(`  - \`${s.thread_id.slice(0, 8)}\` (${s.model}, 额度组 \`${s.quota_group}\`)：等待额度重置${s.expected_reset_at ? `（预计 ${s.expected_reset_at}）` : ''}`);
+        }
+        lines.push('');
+      }
       if ((omni.accounts || []).length) {
         lines.push('**账号池（已脱敏）**');
         for (const a of omni.accounts) {
