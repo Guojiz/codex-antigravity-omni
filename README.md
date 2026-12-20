@@ -7,6 +7,9 @@
 [![Node.js](https://img.shields.io/badge/node-%3E%3D20.0.0-059669)](https://nodejs.org/)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-f59e0b)](./package.json)
 
+> [!CAUTION]
+> **仅供个人自用**：本项目只在本机转发你自己 Google 账号的请求，不提供额度、账号或密钥，不绕过任何付费与配额。非官方通道可能导致账号被限流或封禁，**风险自担**。详见 [免责声明 / Disclaimer](./DISCLAIMER.md)。
+
 把 Google Antigravity（Gemini 4 系列全模态能力）完整接入 OpenAI Codex Desktop / CLI：主会话跨轮直看视频与 PDF、原生听音频、实时 Google Search Grounding、Nano Banana 3 生图/改图、临时 429 静默排队、防 408 大载荷超时保护，以及原生 SwiftUI macOS 菜单栏额度监控。
 
 纯 Node.js 20+，**零外部 npm 依赖**，完全复用本机 [antigravity-gateway](https://github.com/LeeFeee/antigravity-gateway)（默认 `http://127.0.0.1:9897`）与现有账号池，无需额外 API Key。
@@ -220,3 +223,13 @@ CLI bin 别名：`codex-antigravity-omni-mcp`、`codex-antigravity-omni-install`
 
 - 本项目以 [MIT License](./LICENSE) 开源（Copyright (c) 2026 Guojiz）。
 - 集成并致谢 [LeeFeee/antigravity-gateway](https://github.com/LeeFeee/antigravity-gateway)（MIT License）。
+
+---
+
+## 免责声明 / Disclaimer
+
+本项目仅用于个人在自己账号下的技术研究与效率优化，不提供任何额度、账号或密钥，不绕过任何付费与配额机制，亦与 Google、OpenAI 及 Antigravity 官方无任何关联。使用非官方通道接入订阅额度可能违反服务条款并导致账号受限或封禁，相关风险由使用者自行承担。请勿用于转售、共享或商业分发。软件按 MIT 协议“现状”提供，作者不对数据安全、服务稳定性及使用后果作任何担保。
+
+- **只转发你自己的请求**：不共享账号、不分发 Key、不允许转售。
+- **别塞敏感数据**：聊天记录里只存约 40 字节的媒体引用（`[[OMNI_MEDIA_REF:...]]`），但请求本身仍会经过本机网关与上游通道。
+- 完整条款：[DISCLAIMER.md](./DISCLAIMER.md)

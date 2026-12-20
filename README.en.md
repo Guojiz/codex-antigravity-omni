@@ -7,6 +7,9 @@
 [![Node.js](https://img.shields.io/badge/node-%3E%3D20.0.0-059669)](https://nodejs.org/)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-f59e0b)](./package.json)
 
+> [!CAUTION]
+> **Personal use only**: this project only forwards requests from your own Google account on your own machine. It ships no quota, account, or key, and bypasses no paywall or quota mechanism. Unofficial access can get an account throttled or banned — **at your own risk**. See [Disclaimer](./DISCLAIMER.md).
+
 Bring Google Antigravity (Gemini 4 omni-modal capabilities) to OpenAI Codex Desktop / CLI: true main-context video and PDF hydration across follow-up turns, native audio input, live Google Search grounding, Nano Banana 3 image generation/editing, silent 429 cooldown wait queueing, anti-408 large-payload timeouts, and a native SwiftUI macOS Menu Bar quota monitor.
 
 Pure Node.js 20+ with **zero external npm dependencies**. Reuses your local [antigravity-gateway](https://github.com/LeeFeee/antigravity-gateway) (`http://127.0.0.1:9897`) and existing account pool with no extra API keys required.
@@ -220,3 +223,13 @@ CLI bin aliases: `codex-antigravity-omni-mcp`, `codex-antigravity-omni-install`,
 
 - Released under the [MIT License](./LICENSE) (Copyright (c) 2026 Guojiz).
 - Integrates with and credits [LeeFeee/antigravity-gateway](https://github.com/LeeFeee/antigravity-gateway) (MIT License).
+
+---
+
+## Disclaimer
+
+For personal research and efficiency use on your own account only. This project provides no quota, account, or key, bypasses no payment or quota mechanism, and is not affiliated with Google, OpenAI, or Antigravity. Bridging subscription quota over an unofficial path may violate terms of service and lead to a throttled or banned account; you assume that risk. Do not resell, share, or redistribute commercially. Provided "as is" under the MIT License, without warranty of data security, stability, or fitness for use.
+
+- **Your requests only**: no account sharing, no key distribution, no resale.
+- **No sensitive data**: chat records keep only a ~40-byte media reference (`[[OMNI_MEDIA_REF:...]]`), but requests still pass through your local gateway and the upstream channel.
+- Full text: [DISCLAIMER.md](./DISCLAIMER.md)
