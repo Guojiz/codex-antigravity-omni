@@ -887,7 +887,6 @@ function waitForGroupRecoveryOrTimeout(ms, { group, signal, wakeOnRecovery = tru
       cleanup();
       resolve({ reason: 'timeout' });
     }, ms);
-    timer.unref?.();
     if (wakeOnRecovery) recoveryListeners.add(onRecovered);
     signal?.addEventListener('abort', onAbort, { once: true });
   });
