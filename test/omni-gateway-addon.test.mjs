@@ -1,0 +1,397 @@
+import { describe, it, beforeEach, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const addonPath = require.resolve('../src/omni-gateway-addon.cjs');
+const {
+  hydrateOmniMediaRefs,
+  sendWithCooldownWait,
+  buildCodexUsagePayload
+} = require(addonPath);
+
+function writeCacheEntry(dir, id, meta, content) {
+  fs.writeFileSync(path.join(dir, `${id}.json`), JSON.stringify(meta));
+  if (content !== undefined) {
+    fs.writeFileSync(path.join(dir, `${id}.bin`), content);
+  }
+}
+
+describe('omni-gateway-addon: hydrateOmniMediaRefs', () => {
+  let tmpDir;
+  let prevCacheDir;
+
+  beforeEach(() => {
+    prevCacheDir = process.env.ANTIGRAVITY_OMNI_CACHE_DIR;
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omni-addon-test-'));
+    process.env.ANTIGRAVITY_OMNI_CACHE_DIR = tmpDir;
+  });
+
+  afterEach(() => {
+    if (prevCacheDir === undefined) {
+      delete process.env.ANTIGRAVITY_OMNI_CACHE_DIR;
+    } else {
+      process.env.ANTIGRAVITY_OMNI_CACHE_DIR = prevCacheDir;
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('injects media into tool_result.media from content string, object content, and message.text fallback', () => {
+    const id1 = 'omni_1111111111111111';
+    const id2 = 'omni_2222222222222222';
+    const id3 = 'omni_3333333333333333';
+    const b1 = Buffer.from('video-bytes');
+    const b2 = Buffer.from('pdf-bytes');
+    const b3 = Buffer.from('fallback-bytes');
+
+    writeCacheEntry(tmpDir, id1, { id: id1, mimeType: 'video/mp4', filename: 'v.mp4', unloaded: false }, b1);
+    writeCacheEntry(tmpDir, id2, { id: id2, mimeType: 'application/pdf', filename: 'd.pdf', unloaded: false }, b2);
+    writeCacheEntry(tmpDir, id3, { id: id3, mimeType: 'audio/mpeg', filename: 'a.mp3', unloaded: false }, b3);
+
+    const logs = [];
+    const normalized = {
+      messages: [
+        {
+          parts: [{ type: 'tool_result', content: `[[OMNI_MEDIA_REF:${id1}]]` }]
+        },
+        {
+          parts: [{ type: 'tool_result', content: { text: `nested [[OMNI_MEDIA_REF:${id2}]]` } }]
+        },
+        {
+          text: `from message text [[OMNI_MEDIA_REF:${id3}]]`,
+          parts: [{ type: 'tool_result', content: 'plain text without marker' }]
+        }
+      ]
+    };
+
+    const out = hydrateOmniMediaRefs(normalized, { gatewayLog: (msg) => logs.push(msg) });
+    assert.equal(out, normalized);
+    assert.equal(out.messages[0].parts[0].media.length, 1);
+    assert.equal(out.messages[0].parts[0].media[0].id, id1);
+    assert.equal(out.messages[0].parts[0].media[0].mediaType, 'video/mp4');
+    assert.equal(out.messages[0].parts[0].media[0].filename, 'v.mp4');
+    assert.equal(out.messages[0].parts[0].media[0].data, b1.toString('base64'));
+
+    assert.equal(out.messages[1].parts[0].media[0].id, id2);
+    assert.equal(out.messages[2].parts[0].media[0].id, id3);
+    assert.equal(logs.length, 1);
+    assert.match(logs[0], /Antigravity Omni Hydrate/);
+  });
+
+  it('skips unloaded entries, deduplicates IDs, and handles missing/corrupt/empty files safely', () => {
+    const activeId = 'omni_aaaaaaaaaaaaaaaa';
+    const unloadedId = 'omni_bbbbbbbbbbbbbbbb';
+    const missingBinId = 'omni_cccccccccccccccc';
+    const corruptJsonId = 'omni_dddddddddddddddd';
+    const emptyBinId = 'omni_eeeeeeeeeeeeeeee';
+
+    writeCacheEntry(tmpDir, activeId, { id: activeId, mimeType: 'video/mp4', filename: 'ok.mp4', unloaded: false }, Buffer.from('ok'));
+    writeCacheEntry(tmpDir, unloadedId, { id: unloadedId, mimeType: 'video/mp4', filename: 'gone.mp4', unloaded: true }, Buffer.from('gone'));
+    writeCacheEntry(tmpDir, missingBinId, { id: missingBinId, mimeType: 'video/mp4', filename: 'nobin.mp4', unloaded: false });
+    fs.writeFileSync(path.join(tmpDir, `${corruptJsonId}.json`), '{not-json');
+    fs.writeFileSync(path.join(tmpDir, `${corruptJsonId}.bin`), Buffer.from('corrupt'));
+    writeCacheEntry(tmpDir, emptyBinId, { id: emptyBinId, mimeType: 'video/mp4', filename: 'empty.mp4', unloaded: false }, Buffer.alloc(0));
+
+    const normalized = {
+      messages: [
+        {
+          parts: [
+            {
+              type: 'tool_result',
+              content: [
+                `[[OMNI_MEDIA_REF:${activeId}]]`,
+                `[[OMNI_MEDIA_REF:${activeId}]]`,
+                `[[OMNI_MEDIA_REF:${unloadedId}]]`,
+                `[[OMNI_MEDIA_REF:${missingBinId}]]`,
+                `[[OMNI_MEDIA_REF:${corruptJsonId}]]`,
+                `[[OMNI_MEDIA_REF:${emptyBinId}]]`
+              ].join(' ')
+            }
+          ]
+        }
+      ]
+    };
+
+    hydrateOmniMediaRefs(normalized);
+    assert.equal(normalized.messages[0].parts[0].media.length, 1);
+    assert.equal(normalized.messages[0].parts[0].media[0].id, activeId);
+  });
+
+  it('enforces max 3 hydrated media refs (newest first)', () => {
+    const ids = [
+      'omni_0000000000000001',
+      'omni_0000000000000002',
+      'omni_0000000000000003',
+      'omni_0000000000000004'
+    ];
+    for (const id of ids) {
+      writeCacheEntry(tmpDir, id, { id, mimeType: 'video/mp4', filename: `${id}.mp4`, unloaded: false }, Buffer.from(id));
+    }
+
+    const normalized = {
+      messages: ids.map((id) => ({
+        parts: [{ type: 'tool_result', content: `[[OMNI_MEDIA_REF:${id}]]` }]
+      }))
+    };
+
+    hydrateOmniMediaRefs(normalized);
+    assert.equal(normalized.messages[0].parts[0].media, undefined);
+    assert.equal(normalized.messages[1].parts[0].media[0].id, ids[1]);
+    assert.equal(normalized.messages[2].parts[0].media[0].id, ids[2]);
+    assert.equal(normalized.messages[3].parts[0].media[0].id, ids[3]);
+  });
+
+  it('enforces 35 MB total byte cap while still allowing smaller refs that fit', () => {
+    const big1 = 'omni_1000000000000001';
+    const big2 = 'omni_1000000000000002';
+    const small = 'omni_1000000000000003';
+
+    // Walk order is newest first: big2 (18 MB) accepted, big1 (18 MB) skipped (>35 MB), small (1 KB) accepted.
+    writeCacheEntry(tmpDir, small, { id: small, mimeType: 'application/pdf', filename: 's.pdf', unloaded: false }, Buffer.alloc(1024, 0x41));
+    writeCacheEntry(tmpDir, big1, { id: big1, mimeType: 'video/mp4', filename: 'b1.mp4', unloaded: false }, Buffer.alloc(18 * 1024 * 1024, 0x42));
+    writeCacheEntry(tmpDir, big2, { id: big2, mimeType: 'video/mp4', filename: 'b2.mp4', unloaded: false }, Buffer.alloc(18 * 1024 * 1024, 0x43));
+
+    const normalized = {
+      messages: [
+        { parts: [{ type: 'tool_result', content: `[[OMNI_MEDIA_REF:${small}]]` }] },
+        { parts: [{ type: 'tool_result', content: `[[OMNI_MEDIA_REF:${big1}]]` }] },
+        { parts: [{ type: 'tool_result', content: `[[OMNI_MEDIA_REF:${big2}]]` }] }
+      ]
+    };
+
+    hydrateOmniMediaRefs(normalized);
+    assert.equal(normalized.messages[0].parts[0].media[0].id, small);
+    assert.equal(normalized.messages[1].parts[0].media, undefined);
+    assert.equal(normalized.messages[2].parts[0].media[0].id, big2);
+  });
+
+  it('does not throw on invalid/empty normalized input and avoids duplicating existing part.media entries', () => {
+    assert.equal(hydrateOmniMediaRefs(null), null);
+    assert.deepEqual(hydrateOmniMediaRefs({ messages: [] }), { messages: [] });
+
+    const id = 'omni_9999999999999999';
+    writeCacheEntry(tmpDir, id, { id, mimeType: 'image/png', filename: 'i.png', unloaded: false }, Buffer.from('img'));
+    const existingItem = { type: 'media', id, mediaType: 'image/png', data: 'already', filename: 'i.png' };
+    const normalized = {
+      messages: [{ parts: [{ type: 'tool_result', content: `[[OMNI_MEDIA_REF:${id}]]`, media: [existingItem] }] }]
+    };
+    hydrateOmniMediaRefs(normalized);
+    assert.equal(normalized.messages[0].parts[0].media.length, 1);
+    assert.equal(normalized.messages[0].parts[0].media[0].data, 'already');
+  });
+});
+
+describe('omni-gateway-addon: sendWithCooldownWait', () => {
+  it('retries on 429 account_pool_unavailable, exposes active waiter, and cleans up registry', async () => {
+    let attempts = 0;
+    const logs = [];
+    let seenWaitersDuringDelay = [];
+
+    const pool = {
+      async send() {
+        attempts += 1;
+        if (attempts === 1) {
+          const err = new Error('pool cooling down');
+          err.status = 429;
+          err.code = 'account_pool_unavailable';
+          err.retryAfterSeconds = 0.05;
+          setTimeout(() => {
+            const snap = buildCodexUsagePayload({});
+            seenWaitersDuringDelay = snap.omni.cooldown_waiters;
+          }, 50);
+          throw err;
+        }
+        return { ok: true, attempts };
+      }
+    };
+
+    const result = await sendWithCooldownWait(
+      pool,
+      { messages: [] },
+      'gemini-4-neon',
+      {},
+      { gatewayLog: (msg) => logs.push(msg) }
+    );
+
+    assert.deepEqual(result, { ok: true, attempts: 2 });
+    assert.equal(seenWaitersDuringDelay.length, 1);
+    assert.equal(seenWaitersDuringDelay[0].model, 'gemini-4-neon');
+    assert.equal(seenWaitersDuringDelay[0].round, 1);
+    assert.ok(seenWaitersDuringDelay[0].remaining_seconds >= 1);
+    assert.equal(buildCodexUsagePayload({}).omni.cooldown_waiters.length, 0);
+    assert.equal(logs.length, 1);
+    assert.match(logs[0], /Antigravity Omni Wait/);
+  });
+
+  it('respects AbortSignal during cooldown wait and cleans up waiter registry', async () => {
+    const controller = new AbortController();
+    const pool = {
+      async send() {
+        const err = new Error('pool cooling down');
+        err.status = 429;
+        err.code = 'account_pool_unavailable';
+        err.retryAfterSeconds = 30;
+        setTimeout(() => controller.abort(new Error('cancelled by test')), 20);
+        throw err;
+      }
+    };
+
+    await assert.rejects(
+      () => sendWithCooldownWait(pool, {}, 'gemini-helium', { signal: controller.signal }),
+      /cancelled by test/
+    );
+    assert.equal(buildCodexUsagePayload({}).omni.cooldown_waiters.length, 0);
+  });
+
+  it('immediately rethrows non-cooldown errors and over-limit retryAfterSeconds', async () => {
+    const nonCooldownErr = Object.assign(new Error('bad request'), { status: 400, code: 'invalid_request' });
+    let calls = 0;
+    await assert.rejects(
+      () => sendWithCooldownWait({ async send() { calls++; throw nonCooldownErr; } }, {}, 'gemini-4-neon'),
+      (err) => err === nonCooldownErr
+    );
+    assert.equal(calls, 1);
+
+    const tooLongErr = Object.assign(new Error('long cooldown'), {
+      status: 429,
+      code: 'account_pool_unavailable',
+      retryAfterSeconds: 999
+    });
+    let calls2 = 0;
+    await assert.rejects(
+      () => sendWithCooldownWait({ async send() { calls2++; throw tooLongErr; } }, {}, 'gemini-4-neon'),
+      (err) => err === tooLongErr
+    );
+    assert.equal(calls2, 1);
+    assert.equal(buildCodexUsagePayload({}).omni.cooldown_waiters.length, 0);
+  });
+});
+
+describe('omni-gateway-addon: buildCodexUsagePayload', () => {
+  it('masks emails, picks best bucket across accounts, computes windows, 3p limits, limit_reached, and concurrency', () => {
+    const future5h = new Date(Date.now() + 2 * 3600 * 1000).toISOString();
+    const futureWeekly = new Date(Date.now() + 3 * 86400 * 1000).toISOString();
+
+    const accountPool = {
+      status: () => [
+        { id: 'acc1', email: 'alice@example.com', providerType: 'antigravity', healthState: 'available', cooldownUntil: 0 },
+        { id: 'acc2', email: 'bob@example.com', providerType: 'antigravity', healthState: 'cooldown', cooldownUntil: Date.now() + 15_000 },
+        { id: 'acc3', email: 'a@example.com', providerType: 'antigravity', healthState: 'available', cooldownUntil: 0 },
+        { id: 'acc4', email: '', providerType: 'antigravity', healthState: 'available', cooldownUntil: 0 }
+      ]
+    };
+
+    const quotaData = {
+      acc1: {
+        plan: 'pro',
+        groups: [
+          {
+            id: 'gemini',
+            displayName: 'Gemini Pool',
+            buckets: [
+              { id: 'g-5h', window: '5h', remainingFraction: 0.25, resetTime: future5h },
+              { id: 'g-wk', window: 'weekly', remainingFraction: 0.4, resetTime: futureWeekly }
+            ]
+          },
+          {
+            id: '3p',
+            displayName: 'Claude / 3P',
+            buckets: [
+              { id: 'c-5h', window: '5h', remainingFraction: 0.6, resetTime: future5h },
+              { id: 'c-wk', window: 'weekly', remainingFraction: 0.8, resetTime: futureWeekly }
+            ]
+          }
+        ]
+      },
+      acc2: {
+        plan: 'pro',
+        groups: [
+          {
+            id: 'gemini',
+            displayName: 'Gemini Pool',
+            buckets: [
+              { id: 'g-5h', window: '5h', remainingFraction: 0.75, resetTime: future5h },
+              { id: 'g-wk', window: 'weekly', remainingFraction: 0.2, resetTime: futureWeekly }
+            ]
+          }
+        ]
+      }
+    };
+
+    const quotaManager = {
+      peek: (id) => quotaData[id] || null
+    };
+
+    const usageStore = {
+      summary: () => ({
+        byAccount: {
+          acc1: { totalTokens: 1200, requests: 3 },
+          acc2: { totalTokens: 800, requests: 2 }
+        },
+        lifetime: { clientRequests: 5, requests: 5, totalTokens: 2000, inputTokens: 1500, outputTokens: 500 }
+      })
+    };
+
+    const payload = buildCodexUsagePayload({
+      usageStore,
+      accountPool,
+      quotaManager,
+      requestSlots: { active: 2, waiters: [1, 2] },
+      uploadSlots: { waiters: [3] },
+      maxConcurrency: 12,
+      version: '2.5.0'
+    });
+
+    assert.equal(payload.plan_type, 'pro');
+    assert.equal(payload.rate_limit.allowed, true);
+    assert.equal(payload.rate_limit.limit_reached, false);
+    // Picks highest remainingFraction across accounts: 0.75 for 5h -> used 25%, 0.4 for weekly -> used 60%.
+    assert.equal(payload.rate_limit.primary_window.used_percent, 25);
+    assert.equal(payload.rate_limit.primary_window.limit_window_seconds, 18000);
+    assert.ok(payload.rate_limit.primary_window.reset_after_seconds > 0);
+    assert.ok(payload.rate_limit.primary_window.reset_at > 0);
+    assert.equal(payload.rate_limit.secondary_window.used_percent, 60);
+    assert.equal(payload.rate_limit.secondary_window.limit_window_seconds, 604800);
+
+    // 3P additional rate limit
+    assert.equal(payload.additional_rate_limits.length, 1);
+    assert.equal(payload.additional_rate_limits[0].metered_feature, 'antigravity_3p');
+    assert.equal(payload.additional_rate_limits[0].rate_limit.primary_window.used_percent, 40);
+    assert.equal(payload.additional_rate_limits[0].rate_limit.secondary_window.used_percent, 20);
+
+    // Email masking
+    const labels = payload.omni.accounts.map((a) => a.label);
+    assert.deepEqual(labels, ['al***@example.com', 'b***@example.com', 'acc3', 'acc4']);
+    assert.ok(payload.omni.accounts[1].cooldown_seconds > 0);
+
+    // Concurrency & usage
+    assert.deepEqual(payload.omni.concurrency, { active: 2, max: 12, queued: 3 });
+    assert.equal(payload.omni.gateway_version, '2.5.0');
+    assert.equal(payload.omni.usage.total_tokens, 2000);
+  });
+
+  it('sets limit_reached=true and allowed=false when gemini window is exhausted', () => {
+    const payload = buildCodexUsagePayload({
+      accountPool: {
+        status: () => [{ id: 'acc1', email: 'test@example.com', providerType: 'antigravity' }]
+      },
+      quotaManager: {
+        peek: () => ({
+          plan: 'pro',
+          groups: [{
+            id: 'gemini',
+            displayName: 'Gemini',
+            buckets: [{ id: 'g-5h', window: '5h', remainingFraction: 0, resetTime: new Date(Date.now() + 60_000).toISOString() }]
+          }]
+        })
+      }
+    });
+
+    assert.equal(payload.rate_limit.allowed, false);
+    assert.equal(payload.rate_limit.limit_reached, true);
+    assert.equal(payload.rate_limit.primary_window.used_percent, 100);
+  });
+});

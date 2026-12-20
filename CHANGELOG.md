@@ -1,0 +1,56 @@
+# Changelog
+
+All notable changes to `codex-antigravity-omni` are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [1.3.0] - 2026-12-20
+
+### Added
+- **True main-context video & document hydration (`load_video`, `load_document`, `unload_media`)**:
+  - Caches prepared media locally under `~/.antigravity-gateway/omni-media` (override via `ANTIGRAVITY_OMNI_CACHE_DIR`) with `0o700` directory and `0o600` file permissions, 24-hour TTL pruning, and soft-unload (`unloaded: true` + `.bin` deletion).
+  - Emits compact `[[OMNI_MEDIA_REF:omni_<16 hex chars>]]` markers into Codex tool outputs so Codex rollout files stay small while the patched gateway hydrates raw media into `tool_result.media` on every active turn (caps: 3 most recent active refs, 35 MiB combined).
+  - Brings the `gemini-omnimodal` MCP server to exactly **12 tools**.
+- **Portable gateway patch `v6` (`/* codex-antigravity-omni-patch-v6 */`)**:
+  - Copies `src/omni-gateway-addon.cjs` directly into `<gateway>/src/` during `--apply` and removes it cleanly during `--revert`, eliminating fragile cross-repo relative `require()` paths.
+  - Upgrades cleanly from legacy `v1`–`v5` patches by restoring `.omni-orig` baselines before applying `v6`.
+  - Adds `hydrateOmniMediaRefs(...)` right after `MEDIA_STORE.resolveNormalized(...)`.
+- **Native SwiftUI macOS Menu Bar quota monitor (`AntigravityQuotaBar`)**:
+  - Replaces the browser-based HUD with a native macOS 13+ Menu Bar app (`LSUIElement = true`) polling `GET /v1/codex-usage` every 6 seconds.
+  - Displays Gemini and Claude/3P 5-hour/weekly remaining bars (color-coded green ≥40%, orange ≥15%, red <15%), concurrency slots, cooldown wait banner (`等Xs`), lifetime token totals, and masked account pool status.
+  - Compiled and launched via `npm run menubar`, with optional login autostart LaunchAgent (`com.guojiz.antigravity-quota-bar`) via `npm run menubar:autostart`.
+- **CLI quota status line (`npm run quota`)**:
+  - Compact one-line readout from `scripts/statusline-quota.mjs` with a 2-second timeout and `WAIT:N` indicator during active cooldown queueing.
+- **Live `GET /v1/codex-usage` loopback-only endpoint & `antigravity_quota` MCP tool**:
+  - Protected by `DASHBOARD_ACCESS.allows(req.socket?.remoteAddress)` (returns `403` to non-loopback callers), `Cache-Control: no-store`, and email masking (`ab***@domain`).
+  - Wired into Codex via `usage_url` under `[model_providers.antigravity]`.
+- **Anti-408 protection & silent 429 cooldown wait queue**:
+  - Raises gateway `REQUEST_LIMIT` and `PROMPT_BYTE_LIMIT` from 64 MB to **256 MB** to prevent TCP 408 deadlocks on heavy vision threads.
+  - Raises gateway `REQUEST_TIMEOUT` from 300s to **900s**, `server.requestTimeout` to `REQUEST_TIMEOUT + 30s` (930s), `server.headersTimeout` from 30s to **120s**, and `server.keepAliveTimeout` to **120s**.
+  - Adds `sendWithCooldownWait(...)` to silently wait during temporary `429` (`account_pool_unavailable`) cooldowns (up to `4` rounds / `180s` single wait, instant exit on `AbortSignal`).
+  - Configures Codex `[model_providers.antigravity]` with `request_max_retries = 8`, `stream_max_retries = 8`, and `stream_idle_timeout_ms = 600000`.
+- **Publication-grade bilingual documentation**:
+  - Added `README.en.md`, `CHANGELOG.md`, `docs/architecture.md`, and refreshed `README.md` with verified tool counts, exact MIME coverage (60 extensions / 52 unique MIME types), and honest hard boundaries.
+
+### Changed
+- **Safe image detail default (`supports_image_detail_original: false`)**:
+  - Both `scripts/patch-gateway.mjs` and `scripts/setup-codex.mjs` intentionally default `supports_image_detail_original` to `false` to prevent multi-turn 4K PNG payload bloat in long vision sessions.
+- **Consolidated Codex setup**:
+  - `scripts/setup-codex.mjs` automatically consolidates `*-{low,medium,high,xhigh}` variants into base models with effort sliders, sets `usage_url` and retry/idle-timeout settings, upgrades `web_search = "disabled"` to `"live"`, and registers `[mcp_servers.gemini-omnimodal]`.
+- **Expanded `doctor` verification**:
+  - Added checks for `/v1/codex-usage`, `antigravity_quota`, and the `load_video` + `unload_media` cache round-trip alongside existing gateway, config, native `audio_url`, video, PDF, audio, image gen/edit, and Google Search checks (15 total check entries).
+
+### Fixed
+- Prevented TCP 408 deadlocks on heavy multi-turn vision threads caused by the 64 MB default request body/prompt cap and 30s `headersTimeout`.
+- Prevented multi-turn 4K PNG payload explosion by switching `supports_image_detail_original` back to `false` by default.
+- Fixed Codex `audio_url` truncation in `antigravity-gateway` (`src/multimedia.js`) and exposed `audio` in `input_modalities`.
+
+## [1.0.0] - 2026-12-20
+
+### Added
+- Initial zero-dependency Node.js 20+ integration connecting OpenAI Codex Desktop / CLI to local `antigravity-gateway` (`127.0.0.1:9897`).
+- Gateway compatibility patch enabling Codex Responses API `audio_url` parsing and exposing `audio` in `input_modalities`.
+- Local `gemini-omnimodal` MCP server (stdio JSON-RPC 2.0) with initial 8 tools: `inspect_video`, `inspect_document`, `inspect_audio`, `load_audio` (MCP `AudioContent`), `generate_image_file`, `edit_image_file`, `inspect_media_batch`, and `gemini_search`.
+- `src/media-prep.mjs` supporting **60 file extensions / 52 unique MIME types** with automatic `ffmpeg` video proxy transcoding, audio compression, and optional Python (`pypdf` / PyMuPDF) PDF page slicing.
+- Automated installer (`scripts/install.mjs`), Codex configurator (`scripts/setup-codex.mjs`), gateway patcher (`scripts/patch-gateway.mjs`), and end-to-end diagnostic script (`scripts/doctor.mjs`).
+- MIT License with third-party attribution to `LeeFeee/antigravity-gateway`.
